@@ -14,8 +14,11 @@ from typing import Any, Tuple
 
 _SEPARATORS = (",", ":")
 
+#: What stands for a value found inside itself.
+CIRCULAR = "[Circular]"
 
-def _text(value: Any) -> str:
+
+def text_of(value: Any) -> str:
     """A value JSON has no form for, as text. Never raises."""
     try:
         if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
@@ -45,10 +48,10 @@ def _plain(value: Any, ancestors: Tuple[int, ...] = ()) -> Any:
     if not isinstance(value, (dict, list, tuple)):
         return value
     if id(value) in ancestors:
-        return "[Circular]"
+        return CIRCULAR
     path = ancestors + (id(value),)
     if isinstance(value, dict):
-        return {k if isinstance(k, str) else _text(k): _plain(v, path) for k, v in value.items()}
+        return {k if isinstance(k, str) else text_of(k): _plain(v, path) for k, v in value.items()}
     return [_plain(v, path) for v in value]
 
 
@@ -56,7 +59,7 @@ def dumps(value: Any, ensure_ascii: bool = False) -> str:
     """Compact, valid JSON for anything a log call can carry."""
     try:
         return json.dumps(value, separators=_SEPARATORS, ensure_ascii=ensure_ascii,
-                          allow_nan=False, default=_text)
+                          allow_nan=False, default=text_of)
     except (TypeError, ValueError):
         return json.dumps(_plain(value), separators=_SEPARATORS, ensure_ascii=ensure_ascii,
-                          allow_nan=False, default=_text)
+                          allow_nan=False, default=text_of)

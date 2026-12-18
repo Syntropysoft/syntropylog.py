@@ -6,11 +6,13 @@ Synchronous hot path — no background workers, no queues.
 """
 
 import asyncio
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple, TYPE_CHECKING
 
 from . import retention_window
-from .sanitize import clean_tree
+from .limits import Limits, bound
+from .sanitize import clean, clean_tree
 from .transport import transport_name
 
 
@@ -37,6 +39,16 @@ RESERVED_FIELDS = frozenset({
 
 # "No message was passed positionally": it may have come by keyword.
 _NO_MESSAGE: Any = object()
+
+
+# True while an entry is being built and delivered. A ContextVar and not a thread-local, so
+# the tasks an async transport starts inherit it.
+_emitting: ContextVar[bool] = ContextVar("_slpy_emitting", default=False)
+
+
+def is_emitting() -> bool:
+    """True inside a transport or a failure hook, and in the tasks they started."""
+    return _emitting.get()
 
 
 class ReservedFieldError(ValueError):
@@ -78,6 +90,17 @@ def _without_reserved(*sources: Dict[str, Any]) -> Tuple[Dict[str, Any], List[st
     return merged, dropped
 
 
+def _clean_entry(entry: Dict[str, Any], limits: Limits, is_traceback: bool) -> Dict[str, Any]:
+    """The injection boundary and the text limit. `exception` is never cut, because the
+    error is at its end; and when slpy wrote it, it keeps its line breaks."""
+    cleaned = clean_tree(entry, limits.max_depth, limits.max_string_length)
+    text = entry.get("exception")
+    if not isinstance(text, str):
+        return cleaned
+    lines = text.split("\n") if is_traceback else [text]
+    return {**cleaned, "exception": "\n".join(clean(line) for line in lines)}
+
+
 class Logger:
     """
     A named logger. Create via slpy.get_logger(name).
@@ -103,6 +126,7 @@ class Logger:
         exempt_transports: FrozenSet[str] = frozenset(),
         retention_stamp: Optional[Dict[str, Any]] = None,
         live: Optional[_LiveSettings] = None,
+        limits: Limits = Limits(),
     ) -> None:
         self._name = name
         self._live = live or _LiveSettings(level, matrix)
@@ -121,6 +145,7 @@ class Logger:
         # init() against the configured pool; empty means the unmasked entry is
         # never built at all.
         self._exempt_transports = exempt_transports
+        self._limits = limits
 
     # ------------------------------------------------------------------
     # Fluent API
@@ -150,6 +175,7 @@ class Logger:
             exempt_transports=self._exempt_transports,
             retention_stamp=retention_stamp,
             live=self._live,
+            limits=self._limits,
         )
 
     def with_meta(self, payload: Dict[str, Any]) -> "Logger":
@@ -226,19 +252,28 @@ class Logger:
     def _should_emit(self, level: str) -> bool:
         return _LEVEL_ORDER.get(level, 0) >= _LEVEL_ORDER.get(self._live.level, 1)
 
-    def _emit(self, level: str, message: Any, fields: Dict[str, Any], force: bool = False) -> None:
+    def _emit(
+        self, level: str, message: Any, fields: Dict[str, Any], force: bool = False,
+        at: Optional[datetime] = None, exception: Optional[str] = None,
+    ) -> None:
         """Build the entry and hand it to every transport. Never raises."""
         if not force and not self._should_emit(level):
             return
         if message is _NO_MESSAGE:
             message = fields.pop("message", "")
-
+        token = _emitting.set(True)
         try:
-            masked, unmasked, dropped = self._build(level, message, fields)
+            self._deliver(level, message, fields, at or datetime.now(timezone.utc), exception)
+        finally:
+            _emitting.reset(token)
+
+    def _deliver(
+        self, level: str, message: Any, fields: Dict[str, Any], at: datetime, exception: Optional[str]
+    ) -> None:
+        try:
+            masked, unmasked, dropped = self._build(level, message, fields, at, exception)
         except Exception as exc:
-            if self._stats is not None:
-                self._stats.incr_failed_entries()
-            self._notify_failure(exc, None)
+            self._report_failed_entry(exc)
             return
 
         if dropped:
@@ -258,10 +293,11 @@ class Logger:
                 self._watch(pending, transport)
 
     def _build(
-        self, level: str, message: Any, fields: Dict[str, Any]
+        self, level: str, message: Any, fields: Dict[str, Any], at: datetime, exception: Optional[str]
     ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], List[str]]:
         """The masked entry, the unmasked one (only if a sink is exempt) and the names
-        of the caller's fields that were dropped for being reserved."""
+        of the caller's fields that were dropped for being reserved. `at` is the one
+        instant everything in the entry is dated by; `exception`, a traceback."""
         # Logging Matrix filters ONLY the auto-propagating context —
         # core fields, bindings and per-call kwargs are never filtered.
         ctx = self._context_mgr.get() if self._context_mgr else {}
@@ -272,15 +308,18 @@ class Logger:
         # context → bindings → kwargs (most specific wins), and over the three the
         # fields slpy writes, which nobody else can.
         own, dropped = _without_reserved(ctx, self._bindings, fields)
-        at = datetime.now(timezone.utc)
+        limits = self._limits
         entry: Dict[str, Any] = {
             "level": level,
-            "message": message,
+            "message": bound(message, limits, limits.max_depth - 1),
             "timestamp": _iso_timestamp(at),
             "service": self._name,
-            **own,
+            **bound(own, limits, limits.max_depth),
             **self._retention_stamp,
         }
+
+        if exception is not None:
+            entry["exception"] = exception
 
         # The compliance window is anchored to THIS entry's timestamp, not to
         # when the logger was built: a logger created at startup would otherwise
@@ -291,14 +330,16 @@ class Logger:
             if ends is not None:
                 entry["retention_until"] = retention_window.to_iso(ends)
 
-        # Masking, then the injection boundary (strip ANSI/control chars).
-        masked = clean_tree(self._masking.process(entry) if self._masking else entry)
+        # Masking, then the injection boundary (strip ANSI/control chars) and the text limit.
+        is_traceback = exception is not None
+        masked = _clean_entry(
+            self._masking.process(entry) if self._masking else entry, limits, is_traceback)
 
         # The unmasked line is built ONLY when a sink is declared exempt, so the
         # feature costs nothing when unused. Exempt skips masking and nothing
         # else: the matrix already filtered the context above, and the sanitizer
-        # runs here too — an audit ledger still must not receive ANSI escapes.
-        unmasked = clean_tree(entry) if self._exempt_transports else None
+        # and the limits run here too — an audit ledger still must not receive ANSI escapes.
+        unmasked = _clean_entry(entry, limits, is_traceback) if self._exempt_transports else None
         return masked, unmasked, dropped
 
     def _entry_for(
@@ -316,6 +357,11 @@ class Logger:
         if transport_name(transport) not in self._exempt_transports:
             return masked
         return unmasked
+
+    def _report_failed_entry(self, exc: BaseException) -> None:
+        if self._stats is not None:
+            self._stats.incr_failed_entries()
+        self._notify_failure(exc, None)
 
     def _report_transport_failure(self, exc: BaseException, transport: "Transport") -> None:
         """Silent Observer: a broken transport never takes the app down —
@@ -343,7 +389,10 @@ class Logger:
         """`transport` is None when no transport is to blame."""
         if self._on_log_failure is None:
             return
+        token = _emitting.set(True)
         try:
             self._on_log_failure(exc, transport)
         except Exception:
             pass  # the failure hook must never take the pipeline down
+        finally:
+            _emitting.reset(token)

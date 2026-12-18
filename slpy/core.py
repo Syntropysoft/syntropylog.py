@@ -15,6 +15,7 @@ from .matrix import LoggingMatrix
 from .observability import ConsoleObservabilityTransport, ObservabilityEngine, OutboundEvent
 from .retention import RetentionRegistry
 from .stats import SlpyStats, StatsSnapshot
+from .stdlib_capture import StdlibCapture
 from .transport import ConsoleTransport, resolve_exempt_transports
 
 
@@ -40,6 +41,7 @@ class SyntropyLog:
         self._exempt_transports: FrozenSet[str] = frozenset()
         self._stats: Optional[SlpyStats] = None
         self._retention: Optional[RetentionRegistry] = None
+        self._capture: Optional[StdlibCapture] = None
 
     async def init(self, config: Optional[Dict[str, Any]] = None) -> None:
         """
@@ -55,7 +57,7 @@ class SyntropyLog:
         if self._initialized:
             raise RuntimeError("slpy is already initialized. Call shutdown() first.")
 
-        cfg = ConfigManager(config or {})
+        cfg = ConfigManager({} if config is None else config)
         cfg.validate()
         self._config = cfg
 
@@ -99,8 +101,17 @@ class SyntropyLog:
 
         self._initialized = True
 
+        # Last: from here on, every library's logs come in. A config that failed above
+        # has not touched the application's logging.
+        if cfg.logger.capture_stdlib:
+            self._capture = StdlibCapture(self)
+            self._capture.install(cfg.logger.level)
+
     async def shutdown(self) -> None:
         """Release resources and reset state. Safe to call multiple times."""
+        if self._capture is not None:
+            self._capture.uninstall()
+            self._capture = None
         self._initialized = False
         self._config = None
         self._context = None
@@ -137,6 +148,7 @@ class SyntropyLog:
                 on_log_failure=self._config.logger.on_log_failure,
                 retention=self._retention,
                 exempt_transports=self._exempt_transports,
+                limits=self._config.limits,
             )
         return self._loggers[name]
 
@@ -160,6 +172,8 @@ class SyntropyLog:
         self._config.logger.level = level
         for logger in self._loggers.values():
             logger._live.level = level
+        if self._capture is not None:
+            self._capture.set_level(level)
 
     def reconfigure_logging_matrix(self, matrix: Dict[str, list]) -> None:
         """
@@ -179,11 +193,11 @@ class SyntropyLog:
         """
         Return propagation fields with the key names for the given target.
 
-        Without target — uses the HTTP header names from context.propagation:
+        Without target — uses the HTTP header names from context.outbound:
             slpy.get_propagation_headers()
             # → {"X-Correlation-ID": "abc-123", "X-Trace-ID": "xyz-789"}
 
-        With target — uses the key names configured in context.targets:
+        With target — uses the key names configured in context.outbound:
             slpy.get_propagation_headers("kafka")
             # → {"correlationId": "abc-123", "traceId": "xyz-789"}
 
@@ -254,6 +268,7 @@ class SyntropyLog:
             stats.masking_failures    # masking failed (safe payload emitted)
             stats.failed_entries      # the entry could not be built
             stats.reserved_field_drops  # caller fields named like a framework one
+            stats.sink_log_drops      # capture_stdlib: logs written by a sink itself
             stats.uptime_seconds
             stats.native_active       # Rust masking engine in use
         """
@@ -270,6 +285,10 @@ class SyntropyLog:
     # ------------------------------------------------------------------
     # Internal
     # ------------------------------------------------------------------
+
+    def _count_sink_log_drop(self) -> None:
+        if self._stats is not None:
+            self._stats.incr_sink_log_drops()
 
     def _require_initialized(self) -> None:
         if not self._initialized:

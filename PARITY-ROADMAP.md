@@ -1,7 +1,8 @@
 # slpy → SyntropyLog parity roadmap
 
-**Status:** slpy 2.0.0 is what PyPI serves; 2.1.0 is the hardening release of the 2026-12-18
-review below. Behind the family on the stdlib `logging` bridge and `traceparent`, planned for 2.2.0.
+**Status:** 2.1.0 published 2026-12-18, the hardening release of the review below. 2.2.0 closes the
+two structural gaps (the stdlib `logging` bridge and `traceparent`), limits the size of a line, makes
+the configuration strict and rewrites `docs/`.
 
 This document records what source audits verified — **2026-07-10** while planning the JVM port,
 **2026-08-23** aligning against SyntropyLog 2.1.0 and sl4n 1.1.0 — and the remaining gaps vs the
@@ -157,14 +158,20 @@ Divergences from the Node reference, on purpose:
 
 Open, not decided:
 
-- [ ] **A retention policy with a misspelled unit starts and emits no `retention_until`**
-      (`{'year': 7}`). Unknown config keys are ignored across the family (SyntropyLog's `object()`
-      validator keeps them, sl4n does the same), so refusing this one is a boundary decision.
+- [x] **A retention policy with a misspelled unit started and emitted no `retention_until`**
+      (`{'year': 7}`) — DECIDED 2026-12-18 (Gabriel), 2.2.0: every unknown key in the config stops
+      `init()`. See the salvedad below.
 - [ ] **`slpy-native` is not on PyPI** and the name is free for anyone to take. The README no longer
       tells people to `pip install` it.
 
 ## Python salvedades (intentional — keep them)
 
+- **An unknown config key stops `init()`,** where SyntropyLog's `object()` validator keeps it and
+  sl4n's binder ignores it. Decision (Gabriel, 2026-12-18): `'masking': {'rule': [...]}` started and
+  the field it was written for went out in clear. The keys live in `slpy/config_check.py`.
+- **A text keeps 500 characters,** where SyntropyLog keeps 300, and it is configurable (Gabriel,
+  2026-12-18). Lists (1000) and dict keys (500) use SyntropyLog's numbers, which it only applies in its
+  native addon and does not expose. `exception` is never cut; SyntropyLog cuts `stack` like any text.
 - **A policy declaring more than one unit refuses to start**, where the Node reference lets `years`
   win. JS is lenient for a reason specific to its history: `months` had been an unread key, so
   refusing would have *removed* a date from records that already got one, and taking a compliance
@@ -231,7 +238,8 @@ something Python has done well for many years, not by building new machinery.
       cannot throw and there is a test that says so. (b) The emitted label is the **registered
       spelling**; lookup stays case-insensitive. Both tests that pinned the opposite were rewritten
       to pin the new contract.
-- [ ] **Rewrite `docs/`** — `data_masking.md`, `lifecycle.md` and `logger_matrix.md` predate the
+- [x] **Rewrite `docs/`** — DONE 2026-12-18, 2.2.0; `tests/test_docs.py` runs every example and
+      compares what it prints. What it replaced: `data_masking.md`, `lifecycle.md` and `logger_matrix.md` predate the
       refactor and document 11 facade methods that were never in the shipped package
       (`add_masking_rule`, `mask_data`, `get_masking_stats`, `add_shutdown_handler`, `get_status`,
       `add_context`, `add_context_with_matrix`, `configure_logger_matrix`, module-level
@@ -265,19 +273,23 @@ something Python has done well for many years, not by building new machinery.
 
 ### Standing backlog
 
-- [ ] **stdlib `logging` bridge (the structural one)** — slpy today does not touch stdlib
-      `logging` at all: every third-party library's logs (uvicorn, SQLAlchemy, requests…) bypass
-      the pipeline entirely. .NET rides MEL and the JVM rides SLF4J; Python's 20-year standard is
-      stdlib `logging`. Fix is **additive, not a rewrite** (slpy's own API stays, it's published
-      1.0.0): a `logging.Handler` subclass that funnels stdlib records through the slpy pipeline
-      (matrix → mask → retention → sanitize) — the Python twin of the JVM's Logback appender.
-- [ ] **"No death by log" bound** — instead of a bespoke `TimeoutStep` (JS model; and signal-based
+- [x] **stdlib `logging` bridge (the structural one)** — DONE 2026-12-18, 2.2.0, as
+      `logger.capture_stdlib` (`slpy/stdlib_capture.py`). **Boundary (Gabriel, 2026-12-18): opt-in,
+      and when on it takes over** — the installed handlers stop until `shutdown()`. sl4n clears the
+      providers always; here that would have changed the output of every app that upgrades.
+      `critical` maps to `error`: slpy has no such level. The traceback travels whole, as in sl4n
+      and the JVM port; unlike them, its lines are stripped of ANSI and control characters.
+- [x] **"No death by log" bound** — DONE 2026-12-18, 2.2.0 (`slpy/limits.py`), in the entry and not
+      in the rendering, so adapters and the spool get it too; that is why not `reprlib`. Below
+      `masking.max_depth` a container becomes `[MAX_DEPTH]`, as in SyntropyLog: both engines stopped
+      there and passed the rest on in clear. The engines themselves are unchanged, so calling
+      `MaskingEngine.process()` directly still does that. The original note: instead of a bespoke `TimeoutStep` (JS model; and signal-based
       timeouts are a main-thread-only trap), use **stdlib `reprlib`** for non-scalar rendering:
       bounded output *by construction*, in the stdlib since forever. Same philosophy as the JVM's
       flat decision — immune by design beats guarded at runtime. Add size caps on strings; done.
-- [ ] **W3C `traceparent`** in the FastAPI middleware — the header format is a fixed 4-field spec
-      (a few lines to parse); if `opentelemetry-python` is installed, prefer delegating to its
-      propagator (mature, maintained). Part of the "JS-only trio".
+- [x] **W3C `traceparent`** in the middleware — DONE 2026-12-18, 2.2.0. Read inbound as the fallback
+      for `correlation_id`, with SyntropyLog's rules and default (`correlation.ts`). Not propagated
+      outbound, as in the reference: that is the OpenTelemetry SDK's job.
 - [ ] **OpenTelemetry export recipe** — docs + example only, no code: an existing
       `UniversalAdapter` executor emitting via `opentelemetry-python`'s logs API ("JS-only trio").
 - [ ] **Fluent API completion** — `with_source`, `with_transaction_id`: thin sugar over the
@@ -289,7 +301,7 @@ something Python has done well for many years, not by building new machinery.
       singleton is Pythonic; JS needed the factory for test isolation slpy gets via fixtures).
 
 **Family-wide note:** the "JS-only trio" (traceparent, OTel export, full hot reconfig) is missing
-in every port — sl4n's roadmap lists the same three. Whoever closes them first should leave the
+in sl4n; slpy has the first since 2.2.0. Whoever closes them first should leave the
 pattern for the others.
 
 - [x] **Perf: per-field-name decision cache in masking** — DONE 2026-07-11, same day as the

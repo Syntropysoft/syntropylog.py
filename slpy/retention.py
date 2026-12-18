@@ -30,6 +30,7 @@ from types import MappingProxyType
 from typing import Any, Dict, Mapping, Optional, Tuple, Union
 
 from . import retention_window
+from .config_check import unknown_keys
 
 
 class RetentionConfigurationError(ValueError):
@@ -101,13 +102,18 @@ def parse_policy(
     raw: Union[RetentionPolicy, Dict[str, Any]], label: str = "Inline retention policy"
 ) -> RetentionPolicy:
     """
-    A usable policy, or `RetentionConfigurationError` naming it. Refused: more than one
-    unit, a count that is not a whole number, and a window that ends past the last date
+    A usable policy, or `RetentionConfigurationError` naming it. Refused: a key that does
+    not exist (`{'year': 7}` would expire nothing), more than one unit, a count that is not a whole number, and a window that ends past the last date
     Python can hold (9999-12-31), which would fail on every entry tagged with it.
     """
+    if not isinstance(raw, (RetentionPolicy, dict)):
+        raise RetentionConfigurationError("{} must be a dict, not {!r}.".format(label, raw))
     if isinstance(raw, RetentionPolicy):
         policy = raw
     else:
+        unknown = unknown_keys(raw, ("days", "months", "years", "class"), label + ": ")
+        if unknown:
+            raise RetentionConfigurationError(" ".join(unknown))
         policy = RetentionPolicy(
             days=_whole(raw.get("days", 0), "days", label),
             months=_whole(raw.get("months", 0), "months", label),

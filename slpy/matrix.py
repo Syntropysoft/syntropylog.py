@@ -30,8 +30,12 @@ Semantics (identical across SyntropyLog / sl4n / slpy):
 
 from typing import Dict, FrozenSet, List, Optional
 
+from .config_check import unknown_keys
+
 DEFAULT_KEY = "default"
 WILDCARD = "*"
+
+_LEVELS = (DEFAULT_KEY, "debug", "info", "warn", "error", "audit", "silent")
 
 _EMPTY: FrozenSet[str] = frozenset()
 
@@ -61,10 +65,14 @@ class LoggingMatrix:
         """Build a matrix from config. None/empty → no filtering.
 
         A level that is not a list of names raises ValueError: `'info': 'user_id'`
-        would read as its letters and drop every context field in silence.
+        would read as its letters and drop every context field in silence. So does a
+        level that does not exist: `'eror'` would leave `error` to the default.
         """
         if not matrix:
             return cls({}, configured=False)
+        unknown = unknown_keys({str(level).lower(): None for level in matrix}, _LEVELS, "logging_matrix.")
+        if unknown:
+            raise ValueError("; ".join(unknown))
         for level, fields in matrix.items():
             if not _is_list_of_names(fields):
                 raise ValueError(

@@ -19,6 +19,8 @@ import pytest
 import slpy
 from slpy import slpy as facade
 from slpy.config import ConfigManager
+from slpy.config_check import SETTINGS, config_problems
+from slpy.limits import Limits
 from slpy.masking import (MASK_KEYS, MaskingEngine, MaskingRule, MaskingStrategy,
                           _safe_payload, mask_pattern)
 
@@ -198,6 +200,7 @@ def test_the_documented_stats_fields():
     assert set(StatsSnapshot.__dataclass_fields__) == {
         "logs_processed", "transport_failures", "masking_failures",
         "uptime_seconds", "native_active", "failed_entries", "reserved_field_drops",
+        "sink_log_drops",
     }
 
 
@@ -209,8 +212,23 @@ def test_the_documented_reserved_names():
     }
 
 
-def test_the_documented_inbound_limit():
-    assert ConfigManager({}).context.max_inbound_length == 128
+def test_the_documented_defaults():
+    config = ConfigManager({})
+    assert config.context.max_inbound_length == 128
+    assert config.context.parse_traceparent is True
+    assert config.logger.capture_stdlib is False
+    assert config.limits == Limits(max_string_length=500, max_list_items=1000, max_dict_keys=500, max_depth=10)
+
+
+def test_the_documented_config_is_every_key_there_is():
+    """"These are all the keys there are": the block under that title, against the code."""
+    text = (pathlib.Path(__file__).resolve().parent.parent / "llms.txt").read_text(encoding="utf-8")
+    block = text.split("### The whole config shape")[1].split("```")[1]
+    config = eval(block.split("slpy.init(")[1].rstrip().rstrip(")"), {"ConsoleTransport": slpy.ConsoleTransport})
+    assert config_problems(config) == []
+    assert set(config) == set(SETTINGS) | {"logging_matrix", "retention_policies"}
+    for section, keys in SETTINGS.items():
+        assert set(config[section]) == set(keys)
 
 
 def test_the_documented_outbound_event_fields():
@@ -321,6 +339,8 @@ def test_every_python_ci_runs_is_declared_as_a_classifier():
     """The `pyversions` badge is generated from these, so a version CI tests and
     the manifest omits becomes a README that undersells the package."""
     root = pathlib.Path(slpy.__file__).parent.parent
+    if not (root / ".github").is_dir():
+        pytest.skip("the sdist does not carry the workflows")
     classifiers = re.findall(r"Programming Language :: Python :: (\d+\.\d+)",
                              (root / "pyproject.toml").read_text())
     ci = re.search(r'python-version: \[([^\]]+)\]',

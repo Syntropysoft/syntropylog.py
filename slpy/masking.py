@@ -20,9 +20,10 @@ import os
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from ._regex_safety import assert_safe_key_pattern
+from .config_check import unknown_keys
 from .mask_spec import MaskSpec, apply_mask
 
 # ---------------------------------------------------------------------------
@@ -200,14 +201,17 @@ _EXHAUSTED_MASK_LEN = 6
 # Rules from configuration — what is written is what runs, or init() refuses it
 # ---------------------------------------------------------------------------
 
+_RULE_KEYS = ("pattern", "strategy", "custom_mask", "preserve_length", "mask_char", "spec")
+
+
 def _spec_from_config(raw: Any) -> MaskSpec:
-    """A `MaskSpec` from its dict form. Names that are not fields are ignored, as in
-    the rest of the family; a known one that cannot be honoured raises ValueError."""
+    """A `MaskSpec` from its dict form. What cannot be honoured raises ValueError."""
     if isinstance(raw, MaskSpec):
         return raw
     if not isinstance(raw, dict):
         raise ValueError("spec must be a dict or a MaskSpec, not {!r}".format(raw))
-    known = {k: v for k, v in raw.items() if k in MaskSpec.__dataclass_fields__}
+    _refuse_unknown(raw, MaskSpec.__dataclass_fields__, "spec.")
+    known = dict(raw)
     for name in ("redact", "preserve_length"):
         if not isinstance(known.get(name, True), bool):
             raise ValueError("spec.{} must be True or False, not {!r}".format(name, known[name]))
@@ -225,6 +229,12 @@ def _spec_from_config(raw: Any) -> MaskSpec:
     return MaskSpec(**known)
 
 
+def _refuse_unknown(raw: Dict[Any, Any], known: Iterable[str], prefix: str = "") -> None:
+    unknown = unknown_keys(raw, known, prefix)
+    if unknown:
+        raise ValueError("; ".join(unknown))
+
+
 def _require_mask_char(value: Any, name: str) -> None:
     if not isinstance(value, str) or not value:
         raise ValueError("{} must be a non-empty string, not {!r}".format(name, value))
@@ -233,6 +243,9 @@ def _require_mask_char(value: Any, name: str) -> None:
 def _rule_from_config(raw: Any) -> MaskingRule:
     if not isinstance(raw, dict):
         raise ValueError("a rule must be a dict, not {!r}".format(raw))
+    _refuse_unknown(raw, _RULE_KEYS)
+    if not isinstance(raw.get("preserve_length", True), bool):
+        raise ValueError("preserve_length must be True or False, not {!r}".format(raw["preserve_length"]))
     custom_mask = raw.get("custom_mask")
     if custom_mask is not None and not callable(custom_mask):
         raise ValueError("custom_mask must be callable, not {!r}".format(custom_mask))
