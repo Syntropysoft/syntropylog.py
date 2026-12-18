@@ -5,8 +5,9 @@ Named loggers with child() and with_meta() for declarative context binding.
 Synchronous hot path — no background workers, no queues.
 """
 
+import asyncio
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, TYPE_CHECKING
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple, TYPE_CHECKING
 
 from . import retention_window
 from .sanitize import clean_tree
@@ -28,6 +29,54 @@ if TYPE_CHECKING:
 
 _LEVEL_ORDER = {"debug": 0, "info": 1, "warn": 2, "error": 3, "audit": 4, "silent": 99}
 
+#: Fields the framework writes. A caller's field of the same name is dropped.
+RESERVED_FIELDS = frozenset({
+    "level", "message", "timestamp", "service",
+    "retention", "retention_class", "retention_days", "retention_until",
+})
+
+# "No message was passed positionally": it may have come by keyword.
+_NO_MESSAGE: Any = object()
+
+
+class ReservedFieldError(ValueError):
+    """
+    A context field, binding or call field has the name of one slpy writes, so it was
+    dropped: a log line whose `level` or `retention_until` came from the caller cannot
+    be trusted. Never raised — a log call does not raise — but handed to
+    `on_log_failure`, once per name.
+    """
+
+    def __init__(self, field: str) -> None:
+        self.field = field
+        super().__init__(
+            "'{}' is written by slpy and cannot be a log field: the value was dropped. "
+            "Rename the field.".format(field)
+        )
+
+
+class _LiveSettings:
+    """What can change after init(). One instance shared by a named logger and every
+    logger derived from it, so a runtime change reaches them all."""
+
+    __slots__ = ("level", "matrix")
+
+    def __init__(self, level: str, matrix: Optional["LoggingMatrix"]) -> None:
+        self.level = level
+        self.matrix = matrix
+
+
+def _without_reserved(*sources: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
+    """Merge the caller's fields (the last source wins), leaving out the reserved ones.
+    Pure: returns the merged fields and the names that were dropped."""
+    merged: Dict[str, Any] = {}
+    for source in sources:
+        merged.update(source)
+    dropped = [name for name in merged if name in RESERVED_FIELDS]
+    for name in dropped:
+        del merged[name]
+    return merged, dropped
+
 
 class Logger:
     """
@@ -48,24 +97,26 @@ class Logger:
         bindings: Optional[Dict[str, Any]] = None,
         matrix: Optional["LoggingMatrix"] = None,
         stats: Optional["SlpyStats"] = None,
-        on_log_failure: Optional[Callable[[BaseException, "Transport"], None]] = None,
+        on_log_failure: Optional[Callable[[BaseException, Optional["Transport"]], None]] = None,
         retention: Optional["RetentionRegistry"] = None,
         retention_policy: Optional["RetentionPolicy"] = None,
         exempt_transports: FrozenSet[str] = frozenset(),
+        retention_stamp: Optional[Dict[str, Any]] = None,
+        live: Optional[_LiveSettings] = None,
     ) -> None:
         self._name = name
-        self._level = level
+        self._live = live or _LiveSettings(level, matrix)
         self._transports = transports
         self._masking = masking
         self._context_mgr = context_mgr
         self._bindings: Dict[str, Any] = bindings or {}
-        self._matrix = matrix
         self._stats = stats
         self._on_log_failure = on_log_failure
         self._retention = retention
         # Resolved ONCE, when with_retention() built this logger. The date it
         # implies cannot live in the bindings — see _emit.
         self._retention_policy = retention_policy
+        self._retention_stamp: Dict[str, Any] = retention_stamp or {}
         # Names of transports that receive the entry unmasked. Validated at
         # init() against the configured pool; empty means the unmasked entry is
         # never built at all.
@@ -77,19 +128,28 @@ class Logger:
 
     def child(self, **bindings: Any) -> "Logger":
         """Return a new Logger with additional bound fields."""
+        return self._derive({**self._bindings, **bindings}, self._retention_policy, self._retention_stamp)
+
+    def _derive(
+        self,
+        bindings: Dict[str, Any],
+        retention_policy: Optional["RetentionPolicy"],
+        retention_stamp: Dict[str, Any],
+    ) -> "Logger":
         return Logger(
             name=self._name,
-            level=self._level,
+            level=self._live.level,
             transports=self._transports,
             masking=self._masking,
             context_mgr=self._context_mgr,
-            bindings={**self._bindings, **bindings},
-            matrix=self._matrix,
+            bindings=bindings,
             stats=self._stats,
             on_log_failure=self._on_log_failure,
             retention=self._retention,
-            retention_policy=self._retention_policy,
+            retention_policy=retention_policy,
             exempt_transports=self._exempt_transports,
+            retention_stamp=retention_stamp,
+            live=self._live,
         )
 
     def with_meta(self, payload: Dict[str, Any]) -> "Logger":
@@ -113,111 +173,133 @@ class Logger:
             audit = logger.with_retention({'years': 7, 'class': 'SOX'})  # inline
 
         The stamped fields (retention / retention_class / retention_days) travel
-        on every entry and are never filtered by the Logging Matrix — they are
-        bindings, not context. `retention_until` is added per entry, from that
-        entry's own timestamp; see `_emit`.
+        on every entry, are never filtered by the Logging Matrix and cannot be
+        overwritten by a field of the caller. `retention_until` is added per entry,
+        from that entry's own timestamp; see `_build`.
 
-        Raises `RetentionPolicyNotFoundError` when the name is not registered.
+        Raises `RetentionPolicyNotFoundError` when the name is not registered, and
+        `RetentionConfigurationError` for an inline policy that cannot be honoured.
         This is a logger-construction call, made once at wiring time, so it does
         not touch slpy's promise that a log call cannot throw. A typo here is a
         record persisted with no retention at all, found at audit time — that is
         worth a loud failure at startup.
         """
-        from .retention import RetentionPolicyNotFoundError, _to_policy
+        from .retention import RetentionRegistry, parse_policy
 
-        if isinstance(name_or_policy, dict):
-            policy = _to_policy(name_or_policy)
-            stamp = (
-                self._retention.stamp(name_or_policy)
-                if self._retention is not None
-                else {}
-            )
-        else:
-            if self._retention is None:
-                raise RetentionPolicyNotFoundError(str(name_or_policy), ())
-            stamp = self._retention.stamp(name_or_policy)
-            policy = self._retention.require(name_or_policy)
-
-        tagged = self.child(**stamp)
-        tagged._retention_policy = policy
-        return tagged
+        registry = self._retention or RetentionRegistry({})
+        stamp = registry.stamp(name_or_policy)
+        policy = (
+            parse_policy(name_or_policy)
+            if isinstance(name_or_policy, dict)
+            else registry.require(name_or_policy)
+        )
+        return self._derive(self._bindings, policy, stamp)
 
     # ------------------------------------------------------------------
     # Log methods
+    #
+    # `__message` is the pre-3.8 spelling of a positional-only parameter (the floor is
+    # 3.7; type checkers honour it). Named `message`, a field of that name arriving in
+    # `**payload` would raise TypeError out of a log call. `message=` alone still works.
     # ------------------------------------------------------------------
 
-    def debug(self, message: str, **kwargs: Any) -> None:
-        self._emit("debug", message, **kwargs)
+    def debug(self, __message: str = _NO_MESSAGE, **kwargs: Any) -> None:
+        self._emit("debug", __message, kwargs)
 
-    def info(self, message: str, **kwargs: Any) -> None:
-        self._emit("info", message, **kwargs)
+    def info(self, __message: str = _NO_MESSAGE, **kwargs: Any) -> None:
+        self._emit("info", __message, kwargs)
 
-    def warn(self, message: str, **kwargs: Any) -> None:
-        self._emit("warn", message, **kwargs)
+    def warn(self, __message: str = _NO_MESSAGE, **kwargs: Any) -> None:
+        self._emit("warn", __message, kwargs)
 
-    def error(self, message: str, **kwargs: Any) -> None:
-        self._emit("error", message, **kwargs)
+    def error(self, __message: str = _NO_MESSAGE, **kwargs: Any) -> None:
+        self._emit("error", __message, kwargs)
 
-    def audit(self, message: str, **kwargs: Any) -> None:
+    def audit(self, __message: str = _NO_MESSAGE, **kwargs: Any) -> None:
         """Audit level — always emitted regardless of the configured level."""
-        self._emit("audit", message, _force=True, **kwargs)
+        self._emit("audit", __message, kwargs, force=True)
 
     # ------------------------------------------------------------------
     # Internal
     # ------------------------------------------------------------------
 
     def _should_emit(self, level: str) -> bool:
-        return _LEVEL_ORDER.get(level, 0) >= _LEVEL_ORDER.get(self._level, 1)
+        return _LEVEL_ORDER.get(level, 0) >= _LEVEL_ORDER.get(self._live.level, 1)
 
-    def _emit(self, level: str, message: str, _force: bool = False, **kwargs: Any) -> None:
-        if not _force and not self._should_emit(level):
+    def _emit(self, level: str, message: Any, fields: Dict[str, Any], force: bool = False) -> None:
+        """Build the entry and hand it to every transport. Never raises."""
+        if not force and not self._should_emit(level):
+            return
+        if message is _NO_MESSAGE:
+            message = fields.pop("message", "")
+
+        try:
+            masked, unmasked, dropped = self._build(level, message, fields)
+        except Exception as exc:
+            if self._stats is not None:
+                self._stats.incr_failed_entries()
+            self._notify_failure(exc, None)
             return
 
-        # Build entry: context → bindings → kwargs (most specific wins)
-        ctx = self._context_mgr.get() if self._context_mgr else {}
+        if dropped:
+            self._report_reserved(dropped)
+        if self._stats is not None:
+            self._stats.incr_logs_processed()
+
+        for transport in self._transports:
+            try:
+                pending: Any = transport.log(  # type: ignore[func-returns-value]
+                    self._entry_for(transport, masked, unmasked)
+                )
+            except Exception as exc:
+                self._report_transport_failure(exc, transport)
+                continue
+            if isinstance(pending, asyncio.Future):
+                self._watch(pending, transport)
+
+    def _build(
+        self, level: str, message: Any, fields: Dict[str, Any]
+    ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], List[str]]:
+        """The masked entry, the unmasked one (only if a sink is exempt) and the names
+        of the caller's fields that were dropped for being reserved."""
         # Logging Matrix filters ONLY the auto-propagating context —
         # core fields, bindings and per-call kwargs are never filtered.
-        if self._matrix is not None:
-            ctx = self._matrix.filter_context(level, ctx)
+        ctx = self._context_mgr.get() if self._context_mgr else {}
+        matrix = self._live.matrix
+        if matrix is not None:
+            ctx = matrix.filter_context(level, ctx)
+
+        # context → bindings → kwargs (most specific wins), and over the three the
+        # fields slpy writes, which nobody else can.
+        own, dropped = _without_reserved(ctx, self._bindings, fields)
         at = datetime.now(timezone.utc)
         entry: Dict[str, Any] = {
             "level": level,
             "message": message,
             "timestamp": _iso_timestamp(at),
             "service": self._name,
-            **ctx,
-            **self._bindings,
-            **kwargs,
+            **own,
+            **self._retention_stamp,
         }
 
         # The compliance window is anchored to THIS entry's timestamp, not to
         # when the logger was built: a logger created at startup would otherwise
         # stamp the same date forever, and the window has to be reproducible from
-        # the record. Written after the kwargs on purpose — the framework owns
-        # this field and a per-call kwarg must not be able to move a retention date.
+        # the record.
         if self._retention_policy is not None:
             ends = retention_window.until(at.date(), self._retention_policy)
             if ends is not None:
                 entry["retention_until"] = retention_window.to_iso(ends)
 
         # Masking, then the injection boundary (strip ANSI/control chars).
-        masked = self._masking.process(entry) if self._masking else entry
-        masked = clean_tree(masked)
+        masked = clean_tree(self._masking.process(entry) if self._masking else entry)
 
         # The unmasked line is built ONLY when a sink is declared exempt, so the
         # feature costs nothing when unused. Exempt skips masking and nothing
         # else: the matrix already filtered the context above, and the sanitizer
         # runs here too — an audit ledger still must not receive ANSI escapes.
         unmasked = clean_tree(entry) if self._exempt_transports else None
-
-        if self._stats is not None:
-            self._stats.incr_logs_processed()
-
-        for transport in self._transports:
-            try:
-                transport.log(self._entry_for(transport, masked, unmasked))
-            except Exception as exc:
-                self._report_transport_failure(exc, transport)
+        return masked, unmasked, dropped
 
     def _entry_for(
         self, transport: "Transport", masked: Dict[str, Any], unmasked: Optional[Dict[str, Any]]
@@ -240,6 +322,25 @@ class Logger:
         but the failure is counted and surfaced through the hook."""
         if self._stats is not None:
             self._stats.incr_transport_failures()
+        self._notify_failure(exc, transport)
+
+    def _watch(self, pending: "asyncio.Future[Any]", transport: "Transport") -> None:
+        """An async delivery fails after the call returned: report it when it does."""
+        def settle(done: "asyncio.Future[Any]") -> None:
+            exc = asyncio.CancelledError() if done.cancelled() else done.exception()
+            if exc is not None:
+                self._report_transport_failure(exc, transport)
+
+        pending.add_done_callback(settle)
+
+    def _report_reserved(self, names: List[str]) -> None:
+        if self._stats is None:
+            return
+        for name in self._stats.count_reserved_drops(names):
+            self._notify_failure(ReservedFieldError(name), None)
+
+    def _notify_failure(self, exc: BaseException, transport: Optional["Transport"]) -> None:
+        """`transport` is None when no transport is to blame."""
         if self._on_log_failure is None:
             return
         try:

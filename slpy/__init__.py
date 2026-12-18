@@ -36,7 +36,7 @@ from .retention import (RetentionConfigurationError, RetentionPolicy,
 from .retention_window import retention_until
 from .stats import StatsSnapshot
 from .observability import ObservabilityTransport, ConsoleObservabilityTransport, OutboundEvent
-from .logger import Logger
+from .logger import Logger, ReservedFieldError
 
 # Pre-built singleton — import and use directly
 slpy = SyntropyLog()
@@ -72,8 +72,9 @@ __all__ = [
     "ConsoleObservabilityTransport",
     "OutboundEvent",
     "Logger",
+    "ReservedFieldError",
 ]
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 __author__ = "Syntropysoft"
 __license__ = "Apache-2.0"

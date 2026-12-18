@@ -84,15 +84,48 @@ class RetentionPolicy:
     klass: str = ""
 
 
-def _to_policy(raw: Union[RetentionPolicy, Dict[str, Any]]) -> RetentionPolicy:
+def _whole(raw: Any, unit: str, label: str) -> int:
+    """A count as declared, or RetentionConfigurationError. `int()` alone would cut 1.9
+    years to 1 and read True as 1: a window shorter than, or other than, the written one."""
+    try:
+        if isinstance(raw, bool) or int(raw) != float(raw) or int(raw) < 0:
+            raise ValueError(raw)
+        return int(raw)
+    except (TypeError, ValueError, OverflowError):
+        raise RetentionConfigurationError(
+            "{}: {} must be a whole number, 0 or more, not {!r}.".format(label, unit, raw)
+        ) from None
+
+
+def parse_policy(
+    raw: Union[RetentionPolicy, Dict[str, Any]], label: str = "Inline retention policy"
+) -> RetentionPolicy:
+    """
+    A usable policy, or `RetentionConfigurationError` naming it. Refused: more than one
+    unit, a count that is not a whole number, and a window that ends past the last date
+    Python can hold (9999-12-31), which would fail on every entry tagged with it.
+    """
     if isinstance(raw, RetentionPolicy):
-        return raw
-    return RetentionPolicy(
-        days=int(raw.get("days", 0)),
-        months=int(raw.get("months", 0)),
-        years=int(raw.get("years", 0)),
-        klass=str(raw.get("class", "")),
-    )
+        policy = raw
+    else:
+        policy = RetentionPolicy(
+            days=_whole(raw.get("days", 0), "days", label),
+            months=_whole(raw.get("months", 0), "months", label),
+            years=_whole(raw.get("years", 0), "years", label),
+            klass=str(raw.get("class", "")),
+        )
+    declared = "(days={}, months={}, years={})".format(policy.days, policy.months, policy.years)
+    if retention_window.has_ambiguous_unit(policy):
+        raise RetentionConfigurationError(
+            "{} declares more than one unit {}. Declare exactly one.".format(label, declared)
+        )
+    try:
+        retention_window.until(datetime.now(timezone.utc).date(), policy)
+    except (OverflowError, ValueError):
+        raise RetentionConfigurationError(
+            "{} {} ends past 9999-12-31. Declare a shorter window.".format(label, declared)
+        ) from None
+    return policy
 
 
 class RetentionRegistry:
@@ -127,25 +160,17 @@ class RetentionRegistry:
         """
         Build from config. None/empty → an empty registry.
 
-        Raises `RetentionConfigurationError` if a policy declares more than one
-        unit. This runs while the services are built — at startup, not on the
-        logging path.
+        Raises `RetentionConfigurationError` for a policy that cannot be honoured
+        (see `parse_policy`). This runs while the services are built — at startup,
+        not on the logging path.
         """
         if not raw:
             return cls({})
 
-        policies: Dict[str, RetentionPolicy] = {}
-        for name, value in raw.items():
-            policy = _to_policy(value)
-            if retention_window.has_ambiguous_unit(policy):
-                raise RetentionConfigurationError(
-                    "Retention policy '{}' declares more than one unit "
-                    "(days={}, months={}, years={}). Declare exactly one.".format(
-                        name, policy.days, policy.months, policy.years
-                    )
-                )
-            policies[str(name)] = policy
-        return cls(policies)
+        return cls({
+            str(name): parse_policy(value, "Retention policy '{}'".format(name))
+            for name, value in raw.items()
+        })
 
     @property
     def policies(self) -> Mapping[str, RetentionPolicy]:
@@ -202,8 +227,7 @@ class RetentionRegistry:
         - Unregistered name → `RetentionPolicyNotFoundError`.
         """
         if isinstance(name_or_policy, dict):
-            policy = _to_policy(name_or_policy)
-            return _policy_fields(policy)
+            return _policy_fields(parse_policy(name_or_policy))
 
         policy = self.require(name_or_policy)
         return dict(

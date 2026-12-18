@@ -4,6 +4,102 @@ All notable changes to slpy are documented here.
 
 ---
 
+## [2.1.0] — 2026-12-18
+
+Everything here comes from one review of slpy against its siblings, SyntropyLog (Node) and sl4n
+(.NET). It changes what some applications emit and what `init()` accepts, so read *Migrating*
+before upgrading.
+
+### Migrating from 2.0.0
+
+- **More field names are masked by default.** `credential`, `session_id`, `connection_string`,
+  `wallet_location` and their camelCase forms are now `[REDACTED]`; any name containing `phone`,
+  `ssn`, `social_security` or `credit_card` is masked as that identifier. Matching is by substring,
+  so `className` (cla·ssN·ame) has its digits masked too. To keep such a field readable, declare a
+  rule for it: your rules now win.
+- **Your rules come before the default ones.** A rule that used to lose to a default one now
+  decides its field. Review any custom rule whose pattern also matches `email`, `phone`, `token`…
+- **A field of yours cannot replace one of slpy's:** `level`, `message`, `timestamp`, `service`,
+  `retention`, `retention_class`, `retention_days`, `retention_until`. In context, `child()` or a
+  log call, yours is dropped, counted and reported once per name. Rename the field.
+- **`init()` refuses configurations it used to accept and not honour.** The list is under *Fixed —
+  configuration*. Try your production config in a test before deploying.
+- **Transport failures you never saw will now be counted.** `transport_failures` may go up and
+  `on_log_failure` may start firing: those entries were already being lost.
+- **`on_log_failure(exc, transport)` can receive `transport=None`,** when no transport is to blame.
+  A hook that reads `transport.name` must allow for it.
+- **`AdapterTransport.log()` and the console transports raise when they fail,** for code that calls
+  them directly. Through a logger nothing changes: a log call still never raises.
+- **An inbound header longer than 128 characters is discarded.** Raise
+  `context.max_inbound_length`, or set it to `0`, if your ids are longer.
+- **`set_level()` also reaches loggers made with `child()`,** which used to keep the old level.
+
+### Fixed — entries that were lost in silence
+
+- `DurableFileTransport` around an `AdapterTransport`, the combination the README recommends for
+  audit logs, lost every entry of an outage: the adapter swallowed the error and the spool never
+  heard of it. The failure now reaches the spool, async executors included.
+- A failing `executor` or `formatter` is counted and reported. An async one is too, when its task
+  ends.
+- The console lost any line holding a `datetime`, `UUID`, `Decimal`, `set` or exception. They are
+  written as text.
+- `NaN` and `Infinity` produced invalid JSON. They are written as `"NaN"`, `"Infinity"` and
+  `"-Infinity"`.
+- A cyclic value is written as `[Circular]`, and text that stdout cannot encode is escaped.
+- A truncated line in the spool, what a crash mid-write leaves, stopped the application from
+  starting. It is skipped, and the entry written after it is no longer glued to it.
+- With a spool that could not be written, a recovered sink was never tried again.
+- The spool is rewritten atomically.
+
+### Fixed — masking
+
+- The default rules cover every field name SyntropyLog's do, asserted against a fixture its own
+  engine generates, in both the Rust and the Python engine.
+- `add_rule()` puts the rule before the defaults too, and keeps the Rust engine.
+- `spec` and `custom_mask` in a config rule were ignored, and the field was redacted some other
+  way. They now work.
+
+### Fixed — the logger
+
+- `logger.info('m', level=…)` and `message=…` raised `TypeError` out of a log call.
+- Context, bindings and call fields could forge `service`, `timestamp` or the retention policy.
+- A field called `_force` bypassed the log level.
+- An entry that cannot be built is counted in `failed_entries`. It used to raise.
+- `set_level()` and `reconfigure_logging_matrix()` did not reach derived loggers.
+- The sanitizer now covers field names, tuples and the C1 control characters (`\x9b` is a
+  one-character escape sequence).
+
+### Fixed — configuration
+
+`init()` now raises, naming the entry, for:
+
+- a masking rule without a usable `pattern`, or with an invalid `strategy`, `spec`, `mask_char` or
+  `custom_mask`. An empty pattern used to redact the whole entry;
+- a retention window that is negative, fractional, not a number, or ends past the year 9999. The
+  last one used to raise from the log call. Inline policies follow the same rules, in
+  `with_retention()`;
+- a `logging_matrix` level that is not a list of names, which dropped all context;
+- two fields sent under the same outbound header, compared ignoring case.
+
+`set_level()` refuses a level that does not exist.
+
+### Fixed — the web middleware
+
+- A request served before `init()` got a 500. It passes through.
+- The response header is added to the streamed response itself, and one the application set wins.
+- It is plain ASGI and imports nothing from Starlette. Wrap the finished app,
+  `app = SyntropyMiddleware(app)`, when the 500 of an unhandled exception must carry the header.
+
+### Added
+
+- `context.max_inbound_length`, 128 by default.
+- `DurableFileTransport(on_outage_started=…, on_backlog_drained=…, on_corrupt_line=…)`.
+- `get_stats().failed_entries` and `get_stats().reserved_field_drops`.
+- `ReservedFieldError`, handed to `on_log_failure` and never raised.
+- `MASK_KEYS['credential']`.
+
+---
+
 ## [2.0.0] — 2026-08-23
 
 slpy joins the family's masking contract, gains the retention model the Node reference shipped in

@@ -5,7 +5,7 @@ Structured logging with automatic context propagation over `contextvars`, PII ma
 name, compliance retention metadata, and a pluggable transport layer.
 
 PyPI package: **`slpy-log`**. Import name: **`slpy`**. Requires Python **>= 3.7**. Zero runtime
-dependencies; `[fastapi]` extra adds starlette for the middleware.
+dependencies; the `[fastapi]` extra installs FastAPI (the middleware itself is plain ASGI).
 
 Part of the SyntropyLog family — SyntropyLog (Node, the reference), sl4n (.NET),
 syntropylog-java (JVM). The masking primitive is shared: the same
@@ -50,12 +50,14 @@ await slpy.init({
     'logger': {
         'level': 'info',                    # debug | info | warn | error | audit | silent
         'transports': [ConsoleTransport()], # default: [ConsoleTransport()]
-        'on_log_failure': None,             # (exc, transport) -> None. Never raises.
+        'on_log_failure': None,             # (exc, transport | None) -> None. Never raises.
     },
     'masking': {
         'enable_default_rules': True,
         'rules': [{'pattern': r'^cuit$', 'strategy': 'token',
-                   'preserve_length': True, 'mask_char': '*'}],
+                   'preserve_length': True, 'mask_char': '*'},
+                  {'pattern': r'^iban$', 'spec': {'unmask_start': 2, 'unmask_end': 4}}],
+                                            # yours win over the defaults, in this order
         'max_depth': 10,
         'on_masking_error': None,           # (exc) -> None. Never receives the raw payload.
         'exempt_transports': [],            # sink names that receive the entry UNMASKED
@@ -65,6 +67,7 @@ await slpy.init({
         'outbound': {'http': {'correlation_id': 'X-Correlation-ID'},
                      'kafka': {'correlation_id': 'correlationId'}},
         'custom_headers': ['X-Tenant-ID'],
+        'max_inbound_length': 128,          # longer inbound values are discarded; 0 = no cap
     },
     'logging_matrix': {'default': ['request_id'], 'error': ['*']},
     'retention_policies': {'SOX_AUDIT': {'years': 7, 'class': 'SOX'}},
@@ -86,7 +89,7 @@ slpy reads for configuration (`SLPY_NATIVE_DISABLE=1` disables the Rust addon).
 | `slpy.get(field)` | `str \| None` | One context field's current value. |
 | `slpy.get_propagation_headers(target=None)` | `dict[str, str]` | Wire names from `context.outbound`; `target` defaults to `'http'`. |
 | `slpy.get_propagation_header_name(field)` | `str \| None` | The HTTP header name for a field. |
-| `slpy.set_level(level)` | `None` | Runtime, applies to every existing logger. |
+| `slpy.set_level(level)` | `None` | Runtime, applies to every existing logger, derived ones included. `ValueError` for an unknown level. |
 | `slpy.reconfigure_logging_matrix(matrix)` | `None` | Runtime. Only context visibility; masking, level and transports stay as set at init. |
 | `slpy.get_stats()` | `StatsSnapshot` | See Observability. |
 | `slpy.is_initialized` | `bool` | The only call that does not require init. |
@@ -114,8 +117,16 @@ a NEW logger. **A log call never raises** — a broken transport is isolated, co
 ```
 
 Field order: `level`, `message`, `timestamp`, `service`, then context, then bindings, then per-call
-kwargs — the most specific wins. `retention_until` is written last: the framework owns it and a
-kwarg cannot move a compliance date.
+kwargs — the most specific wins.
+
+**Reserved names:** `level`, `message`, `timestamp`, `service`, `retention`, `retention_class`,
+`retention_days`, `retention_until`. slpy writes them. A context, `child()` or per-call field with
+one of these names is DROPPED (never raised), counted in `reserved_field_drops`, and reported once
+per name to `on_log_failure` as a `ReservedFieldError` with `transport=None`.
+
+Values JSON cannot hold are written as text by the console and the spool: dates as ISO-8601,
+exceptions as `Type: message`, the rest as `str(value)`; `NaN`/`±Infinity` as `"NaN"`,
+`"Infinity"`, `"-Infinity"`. Any other transport receives the original objects.
 
 `timestamp` is ISO-8601 with milliseconds and offset, always UTC.
 
@@ -138,6 +149,7 @@ are covered:
 | `email`, `mail`, `e-mail` | `john@example.com` | `j***@example.com` |
 | `password`, `pass`, `pwd`, `secret` | `hunter2` | `[REDACTED]` |
 | `token`, `key`, `auth`, `jwt`, `bearer` | `abc123xyz` | `[REDACTED]` |
+| `credential`, `session_id`, `connection_string`, `wallet_location` | `abc123xyz` | `[REDACTED]` |
 | `credit_card`, `card_number`, … | `4111-1111-1111-1234` | `****-****-****-1234` |
 | `ssn`, `social_security`, … | `123-45-6789` | `***-**-6789` |
 | `phone`, `mobile`, `tel`, `cell` | `+1 (555) 123-4567` | `+* (***) ***-4567` |
@@ -162,7 +174,10 @@ MaskSpec(
 )
 ```
 
-Pass `spec=` on a rule for a declarative custom mask that **also runs in the Rust engine**:
+Custom rules are evaluated BEFORE the default ones, in declared order, first match wins: a rule for
+`phone` replaces the default mask of `phone`. `add_rule()` follows the same order.
+
+Pass `spec=` on a rule (or `'spec': {...}` in config) for a declarative custom mask that **also runs in the Rust engine**:
 
 ```python
 MaskingRule(pattern=r'^cuit$', strategy=MaskingStrategy.CUSTOM,
@@ -222,7 +237,8 @@ slpy.get_logger('payments').with_retention('SOX_AUDIT').audit('override', user_i
 `retention_until` is the end of the mandatory window, materialized at write time so a sweep is a
 range scan. **Not an expiry:** reaching it ends the obligation, it does not authorize deletion.
 
-- **Declare exactly one unit.** Two raises `RetentionConfigurationError` at `init()`.
+- **Declare exactly one unit.** Two raises `RetentionConfigurationError` at `init()`. So does a count
+  that is negative, fractional or not a number, and a window that ends past 9999-12-31.
 - **Prefer the calendar unit.** `2555` days is 7 × 365 and ends two days before seven actual years.
 - **Rounding errs long, never short.** 31-Jan + 1 month → 3-Mar (not 28-Feb); 29-Feb + 1 year →
   1-Mar.
@@ -259,7 +275,7 @@ context — core fields, `child()` bindings and per-call kwargs are never filter
 'logging_matrix': {'default': ['request_id'], 'error': ['*'], 'debug': []}
 ```
 
-`'*'` allows every context field. **A configured matrix with no `default` drops ALL context on an
+A level must be a LIST of names: `'error': '*'` raises `ValueError`. `'*'` allows every context field. **A configured matrix with no `default` drops ALL context on an
 unlisted level** — that is the easiest thing to get wrong. No matrix at all means no filtering.
 `slpy.reconfigure_logging_matrix(...)` replaces it at runtime.
 
@@ -274,7 +290,7 @@ await httpx.get(url, headers=slpy.get_propagation_headers())
 await producer.send(topic, headers=slpy.get_propagation_headers('kafka'))
 ```
 
-FastAPI/ASGI (needs the `[fastapi]` extra):
+FastAPI or any ASGI app:
 
 ```python
 from slpy.fastapi import SyntropyMiddleware
@@ -283,12 +299,16 @@ app.add_middleware(SyntropyMiddleware, source='default')
 
 `source` selects which map under `context.inbound` to read. The middleware generates a
 `correlation_id` when the inbound header is absent, adds `method` and `path` to the context, and
-echoes the propagated fields onto the response using the `context.outbound['http']` names.
+echoes the propagated fields onto the response using the `context.outbound['http']` names, unless the
+app set that header itself. Values over `context.max_inbound_length` are discarded, never cut. A
+request before `init()` passes through. With `add_middleware`, the 500 of an unhandled exception does
+not carry the header; `app = SyntropyMiddleware(app)` makes it.
 
 ## Transports
 
 Anything with `log(entry: dict) -> None` is a transport. No base class required; inherit
-`Transport` only if you want the default `name` attribute.
+`Transport` only if you want the default `name` attribute. **Let failures raise:** the logger absorbs
+them, and a swallowed one cannot be counted, reported or spooled.
 
 | | |
 | --- | --- |
@@ -296,7 +316,7 @@ Anything with `log(entry: dict) -> None` is a transport. No base class required;
 | `PrettyConsoleTransport(colors=None)` | Colored human output; falls back to JSON when stdout is not a TTY. |
 | `AdapterTransport(name, adapter, formatter=None)` | Delegates to a `UniversalAdapter`. |
 | `UniversalAdapter(executor)` | Wraps a sync or async function that receives the entry. |
-| `DurableFileTransport(inner, spool_path)` | Disk spool: a failing inner transport does not lose entries; the backlog drains on the next successful write. |
+| `DurableFileTransport(inner, spool_path, on_outage_started=None, on_backlog_drained=None, on_corrupt_line=None)` | Disk spool: a failing inner transport does not lose entries; the backlog drains on the next successful write. Callbacks receive `(exc)`, `(delivered: int)`, `(exc, line)`. |
 
 Set `self.name` when config needs to address the instance (several adapters of one class, or
 `exempt_transports`). A transport that raises is isolated, counted, and reported — other transports
@@ -309,6 +329,8 @@ stats = slpy.get_stats()   # StatsSnapshot
 stats.logs_processed       # entries emitted
 stats.transport_failures   # transport.log() raised and was absorbed
 stats.masking_failures     # masking failed; a safe payload was emitted
+stats.failed_entries       # the entry could not be built
+stats.reserved_field_drops # caller fields dropped for using a reserved name
 stats.uptime_seconds
 stats.native_active        # the Rust masking engine is in use
 ```
@@ -322,10 +344,12 @@ service. Disable with `observability: {'enabled': False}`.
 | Exception | Raised |
 | --- | --- |
 | `RuntimeError` | Any call before `init()`, or `init()` twice. |
-| `ValueError` | Invalid `logger.level`; an unsafe custom key pattern at `MaskingRule(...)`. |
-| `RetentionConfigurationError` | A policy declaring more than one unit, at `init()`. |
+| `ValueError` | At `init()`: invalid `logger.level`; a masking rule, matrix level or `max_inbound_length` that cannot be honoured; two fields under one outbound name. At `set_level()`: unknown level. At `MaskingRule(...)`: an empty or unsafe key pattern. |
+| `RetentionConfigurationError` | A policy that cannot be honoured (two units, a bad count, past year 9999), at `init()` or at an inline `with_retention({...})`. |
 | `RetentionPolicyNotFoundError` | `with_retention(name)` / `require(name)` with an unregistered name. |
 | `UnknownExemptTransportError` | `masking.exempt_transports` names a transport that is not configured, at `init()`. |
+
+`ReservedFieldError` exists but is never raised: it is only handed to `on_log_failure`.
 
 Every one of these is raised at wiring time. **No log call raises, ever.**
 
@@ -364,6 +388,8 @@ requires; an older wheel falls back to Python rather than run different semantic
 
 - `log.warning(...)` — the method is **`warn`**.
 - Interpolating PII into the message. Masking is by field name; the message is never scanned.
+- Logging a field named `level`, `message`, `service` or `timestamp`. It is dropped; rename it.
+- Reading `transport.name` in `on_log_failure` without allowing for `transport=None`.
 - Expecting `logger.child(...)` to mutate. Every fluent call returns a new logger.
 - A configured `logging_matrix` without `default` — every unlisted level loses ALL context.
 - Expecting `mask_char` to apply to `password`/`token`. They redact whole, by design.

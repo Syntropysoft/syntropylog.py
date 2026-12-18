@@ -106,6 +106,8 @@ async def test_shutdown_is_safe_to_repeat(uninitialized):
     ("email",       "john@example.com",     "j***@example.com"),
     ("password",    "hunter2",              "[REDACTED]"),
     ("token",       "abc123xyz",            "[REDACTED]"),
+    ("session_id",  "abc123xyz",            "[REDACTED]"),
+    ("credential",  "abc123xyz",            "[REDACTED]"),
     ("credit_card", "4111-1111-1111-1234",  "****-****-****-1234"),
     ("ssn",         "123-45-6789",          "***-**-6789"),
     ("phone",       "+1 (555) 123-4567",    "+* (***) ***-4567"),
@@ -181,7 +183,7 @@ def test_documented_constructor_signatures():
     assert list(inspect.signature(slpy.AdapterTransport.__init__).parameters)[1:] == \
         ["name", "adapter", "formatter"]
     assert list(inspect.signature(slpy.DurableFileTransport.__init__).parameters)[1:] == \
-        ["inner", "spool_path"]
+        ["inner", "spool_path", "on_outage_started", "on_backlog_drained", "on_corrupt_line"]
     assert inspect.signature(
         slpy.PrettyConsoleTransport.__init__).parameters["colors"].default is None
 
@@ -195,8 +197,20 @@ def test_the_documented_stats_fields():
     from slpy.stats import StatsSnapshot
     assert set(StatsSnapshot.__dataclass_fields__) == {
         "logs_processed", "transport_failures", "masking_failures",
-        "uptime_seconds", "native_active",
+        "uptime_seconds", "native_active", "failed_entries", "reserved_field_drops",
     }
+
+
+def test_the_documented_reserved_names():
+    from slpy.logger import RESERVED_FIELDS
+    assert RESERVED_FIELDS == {
+        "level", "message", "timestamp", "service",
+        "retention", "retention_class", "retention_days", "retention_until",
+    }
+
+
+def test_the_documented_inbound_limit():
+    assert ConfigManager({}).context.max_inbound_length == 128
 
 
 def test_the_documented_outbound_event_fields():

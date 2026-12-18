@@ -2,6 +2,7 @@
 
 import asyncio
 import pytest
+from slpy.logger import Logger
 from slpy.transport import AdapterTransport, UniversalAdapter
 
 
@@ -145,27 +146,21 @@ def test_no_formatter_passes_entry_unchanged():
 
 
 # ---------------------------------------------------------------------------
-# Silent observer
+# Silent observer — the LOG CALL never raises. The transport does, or nobody could
+# count, report or spool the failure (2.0.0 swallowed it here; test_no_log_is_lost.py).
 # ---------------------------------------------------------------------------
 
-def test_executor_error_does_not_raise():
-    def bad_executor(data):
-        raise RuntimeError("db is down")
-
-    transport = AdapterTransport(
-        name="test",
-        adapter=UniversalAdapter(executor=bad_executor),
-    )
-    transport.log(make_entry())  # must not raise
+def _raise(exc):
+    raise exc
 
 
-def test_formatter_error_does_not_raise():
-    def bad_formatter(entry):
-        raise ValueError("bad schema")
-
-    transport = AdapterTransport(
-        name="test",
-        adapter=UniversalAdapter(executor=lambda d: None),
-        formatter=bad_formatter,
-    )
-    transport.log(make_entry())  # must not raise
+@pytest.mark.parametrize("transport", [
+    AdapterTransport(name="test", adapter=UniversalAdapter(executor=lambda d: _raise(RuntimeError("db is down")))),
+    AdapterTransport(name="test", adapter=UniversalAdapter(executor=lambda d: None),
+                     formatter=lambda e: _raise(ValueError("bad schema"))),
+], ids=["executor", "formatter"])
+def test_an_adapter_error_reaches_the_logger_and_never_the_caller(transport):
+    with pytest.raises((RuntimeError, ValueError)):
+        transport.log(make_entry())
+    Logger(name="svc", level="info", transports=[transport],
+           masking=None, context_mgr=None).info("must not raise")

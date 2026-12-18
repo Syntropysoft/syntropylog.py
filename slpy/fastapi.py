@@ -1,5 +1,5 @@
 """
-FastAPI / ASGI middleware for slpy.
+ASGI middleware for slpy — FastAPI, Starlette or any other ASGI app.
 
 One line wires automatic context propagation into every request:
 
@@ -11,83 +11,110 @@ One line wires automatic context propagation into every request:
 The `source` parameter selects which inbound mapping to use — declared
 in context.inbound config. Each source can have different header names
 for the same conceptual fields.
+
+With `add_middleware`, Starlette keeps its own handler for unhandled exceptions OUTSIDE
+every middleware, so that one 500 leaves without the correlation header. Wrap the
+finished app instead when it must carry it:
+
+    app = SyntropyMiddleware(app)
+
+Plain ASGI, nothing imported from Starlette: the endpoint runs in the request's own task
+and streaming responses are not buffered.
 """
 
 import uuid
-from typing import Any, Dict
+from typing import Any, Awaitable, Callable, Dict, List, MutableMapping, Optional, Tuple
 
-try:
-    from starlette.middleware.base import BaseHTTPMiddleware
-    from starlette.requests import Request
-    from starlette.responses import Response
-    _starlette_available = True
-except ImportError:
-    _starlette_available = False
+Message = MutableMapping[str, Any]
+Headers = List[Tuple[bytes, bytes]]
 
 
-def _require_starlette() -> None:
-    if not _starlette_available:
-        raise ImportError(
-            "starlette is required for SyntropyMiddleware. "
-            "Install it with: pip install fastapi  (starlette is included)"
+def _inbound_value(headers: Dict[str, str], name: str, limit: int) -> Optional[str]:
+    """A header's value, or None when it is absent, empty or over the limit. A long
+    value is discarded and never cut: a cut id matches nothing the caller has."""
+    value = headers.get(name.lower())
+    if not value or (limit > 0 and len(value) > limit):
+        return None
+    return value
+
+
+def _request_fields(
+    headers: Dict[str, str], inbound: Dict[str, str], custom_headers: List[str], limit: int
+) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """The context fields of a request, and the subset that came from `inbound` (the
+    ones echoed on the response). Only a missing `correlation_id` is generated."""
+    mapped: Dict[str, str] = {}
+    for field_name, header_name in inbound.items():
+        value = _inbound_value(headers, header_name, limit)
+        if value is None and field_name == "correlation_id":
+            value = str(uuid.uuid4())
+        if value is not None:
+            mapped[field_name] = value
+
+    fields: Dict[str, Any] = dict(mapped)
+    for header_name in custom_headers:
+        value = _inbound_value(headers, header_name, limit)
+        if value is not None:
+            fields[header_name.lower().replace("-", "_")] = value
+    return fields, mapped
+
+
+def _with_missing(headers: Headers, extra: Dict[str, str]) -> Headers:
+    """`headers` plus the ones in `extra` the application did not set itself."""
+    present = {bytes(name).lower() for name, _ in headers}
+    added = [(name.lower().encode("latin-1"), value.encode("latin-1")) for name, value in extra.items()]
+    return list(headers) + [pair for pair in added if pair[0] not in present]
+
+
+class SyntropyMiddleware:
+    """
+    ASGI middleware that opens a slpy context scope per HTTP request.
+
+    source — selects the inbound mapping declared in context.inbound.
+             Defaults to 'default'. Use a constant for clarity:
+
+                 app.add_middleware(SyntropyMiddleware, source=SOURCE_FRONTEND)
+
+    A request served before `slpy.init()` (or after `shutdown()`) passes through, and so
+    do the other ASGI scopes (websocket, lifespan).
+    """
+
+    def __init__(self, app: Any, source: str = "default") -> None:
+        self.app = app
+        self._source = source
+
+    async def __call__(
+        self,
+        scope: MutableMapping[str, Any],
+        receive: Callable[[], Awaitable[Message]],
+        send: Callable[[Message], Awaitable[None]],
+    ) -> None:
+        from slpy import slpy  # late import to avoid circular dependency
+
+        if scope["type"] != "http" or not slpy.is_initialized:
+            await self.app(scope, receive, send)
+            return
+
+        config = slpy._config.context  # type: ignore[union-attr]
+        inbound = config.inbound.get(self._source, {})
+        outbound = config.outbound.get("http", {})
+
+        headers: Dict[str, str] = {}
+        for name, value in scope.get("headers", []):
+            headers.setdefault(name.decode("latin-1").lower(), value.decode("latin-1"))
+
+        fields, mapped = _request_fields(
+            headers, inbound, config.custom_headers, config.max_inbound_length
         )
+        # Echoed under the outbound HTTP wire name, if one is configured.
+        echoed = {outbound.get(name, inbound[name]): value for name, value in mapped.items()}
 
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                message = {**message, "headers": _with_missing(message.get("headers", []), echoed)}
+            await send(message)
 
-if _starlette_available:
-    class SyntropyMiddleware(BaseHTTPMiddleware):
-        """
-        ASGI middleware that opens a slpy context scope per request.
-
-        source — selects the inbound mapping declared in context.inbound.
-                 Defaults to 'default'. Use a constant for clarity:
-
-                     app.add_middleware(SyntropyMiddleware, source=SOURCE_FRONTEND)
-        """
-
-        def __init__(self, app: Any, source: str = "default") -> None:
-            super().__init__(app)
-            self._source = source
-
-        async def dispatch(self, request: Request, call_next: Any) -> Response:
-            from slpy import slpy  # late import to avoid circular dependency
-
-            inbound_map: Dict[str, str] = (
-                slpy._config.context.inbound.get(self._source, {})
-            )
-            outbound_http: Dict[str, str] = (
-                slpy._config.context.outbound.get("http", {})
-            )
-            custom_headers = slpy._config.context.custom_headers
-
-            ctx_fields: Dict[str, Any] = {}
-            response_headers: Dict[str, str] = {}
-
-            for field_name, header_name in inbound_map.items():
-                value = request.headers.get(header_name)
-                if value is None and field_name == "correlation_id":
-                    value = str(uuid.uuid4())
-                if value is not None:
-                    ctx_fields[field_name] = value
-                    # Forward using the outbound HTTP wire name if configured
-                    outbound_header = outbound_http.get(field_name, header_name)
-                    response_headers[outbound_header] = value
-
-            for header_name in custom_headers:
-                value = request.headers.get(header_name)
-                if value is not None:
-                    key = header_name.lower().replace("-", "_")
-                    ctx_fields[key] = value
-
-            ctx_fields["method"] = request.method
-            ctx_fields["path"] = str(request.url.path)
-
-            async with slpy.context(**ctx_fields):
-                response = await call_next(request)
-                for header_name, value in response_headers.items():
-                    response.headers[header_name] = value
-                return response
-
-else:
-    class SyntropyMiddleware:  # type: ignore[no-redef]
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            _require_starlette()
+        fields["method"] = scope.get("method", "")
+        fields["path"] = scope.get("path", "")
+        async with slpy.context(**fields):
+            await self.app(scope, receive, send_with_headers)
