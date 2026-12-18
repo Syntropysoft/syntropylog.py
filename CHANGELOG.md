@@ -4,6 +4,89 @@ All notable changes to slpy are documented here.
 
 ---
 
+## [2.2.0] — 2026-12-18
+
+slpy now reaches the logs it did not write, puts a ceiling on the size of a line, and refuses a
+configuration it does not understand. The last two change what existing applications do, so read
+*Migrating* before upgrading.
+
+### Migrating from 2.1.0
+
+- **`init()` refuses keys it does not know.** They used to be ignored, so a config with a leftover or
+  misspelled key stops starting. The error names every one and the closest valid key. Start your
+  production config in a test before deploying. `context.propagation` and `context.targets`, from
+  before 0.3.1, are `context.outbound`: if you still have them, your headers were not being sent.
+- **Texts over 500 characters are cut,** and lists over 1000 items and dicts over 500 keys too. If you
+  log long bodies or SQL, raise `logger.max_string_length`, `max_list_items` and `max_dict_keys`; `0`
+  turns each one off. An audit ledger gets cut values too.
+- **A dict or list more than 10 levels down is now `[MAX_DEPTH]`.** Raise `masking.max_depth` if you
+  log deeper structures.
+- **`correlation_id` can now be a trace id.** A request with no usable correlation header but with
+  a W3C `traceparent` gets that trace id, 32 hex characters, where it used to get a new UUID. Set
+  `context.parse_traceparent` to `False` to keep the old behaviour.
+- Python's own `logging` is left alone until you turn `capture_stdlib` on.
+
+### Added — `logger.capture_stdlib`
+
+uvicorn, SQLAlchemy, httpx and nearly every library write through Python's `logging`, and those
+lines went out as they were: another format, no context, no masking. With
+`'logger': {'capture_stdlib': True}` they go through the same pipeline as your own.
+
+- **It is off by default, and when on it takes over.** The handlers already installed, uvicorn's
+  included, stop writing until `shutdown()` puts them back. Otherwise every line would keep an
+  unmasked copy.
+- **`extra={…}` and named arguments are fields**, so they are masked. A named argument is masked in
+  the message too: `'user %(email)s'` goes out as `user j***@example.com`.
+- **Positional arguments are free text**, like any message: `'user %s'` goes out as written. This
+  includes uvicorn's access line, which carries the query string.
+- **An exception travels whole**, with its traceback, in `exception`. A masking rule for that name
+  redacts it.
+- `critical` becomes `error`. slpy's level decides what comes in, and `set_level()` reaches it.
+- What a transport, or the library it uses, logs while delivering is dropped and counted in
+  `get_stats().sink_log_drops`: emitted, each line would produce another.
+
+### Added — `traceparent`
+
+The web middleware resolves `correlation_id` in SyntropyLog's order: your declared header, then
+`traceparent`, then a new UUID.
+
+### Added — a ceiling on the size of a line
+
+A 5 MB text went out whole, and a list of 200,000 objects held the application for a third of a
+second inside one log call.
+
+- **A text keeps 500 characters** and ends in `...`, the message included. So does a value that is
+  written as text, such as an exception or bytes.
+- **`exception` is never cut.** The error is at the end of a traceback.
+- **A list keeps 1000 items and a dict 500 keys,** as in SyntropyLog, with a note of how many were
+  omitted. The fields slpy writes do not count and are never the ones left out.
+- Values are masked whole and cut afterwards.
+
+### Fixed — configuration
+
+- **A misspelled key stops `init()`** instead of being ignored, in every section, in masking rules and
+  their `spec`, in matrix levels and in retention policies. `'masking': {'rule': [...]}` used to start
+  and send the field out in clear; `{'year': 7}` gave records no `retention_until`.
+- **So does a value of the wrong shape:** `custom_headers: 'X-Tenant'` was read letter by letter, and
+  an `inbound` list would have failed on every request.
+
+### Fixed — masking
+
+- **A sensitive field more than `masking.max_depth` levels down went out in clear,** in both engines.
+  A dict or a list below that depth is now replaced by `[MAX_DEPTH]`, as SyntropyLog does.
+
+### Changed
+
+- `docs/` is rewritten. The three guides described a library that never shipped; now every example in
+  them runs in the test suite. So does every script in `examples/`, and number 09 is fixed: it
+  configured `context.targets` and printed empty headers.
+- `PrettyConsoleTransport` writes a traceback on its own lines, below the entry.
+- A log call costs about a third less than in 2.1.0, with the size limits on: the control-character
+  check, which 2.1.0 made slower by also covering field names, now runs as one compiled expression.
+- A value that contains itself is written as `[Circular]` where it repeats, for every transport.
+
+---
+
 ## [2.1.0] — 2026-12-18
 
 Everything here comes from one review of slpy against its siblings, SyntropyLog (Node) and sl4n

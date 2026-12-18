@@ -1,7 +1,8 @@
 """A configuration does what it says, or `init()` refuses it and names the entry.
 
-The same rule sl4n follows (1.4.0 / 1.5.0). Unknown keys are still ignored, as in the
-Node reference and sl4n: this is about values slpy reads and cannot honour.
+The same rule sl4n follows (1.4.0 / 1.5.0). Since 2.2.0 a key slpy does not know is refused
+too, where the Node reference and sl4n ignore it: `'masking': {'rule': [...]}` started, and
+the field it was written for went out in clear.
 """
 
 import pytest
@@ -25,7 +26,10 @@ async def run(request, monkeypatch):
 
     async def _run(config, **fields):
         spy = Spy()
-        await slpy.init(dict(config, logger={"transports": [spy]}))
+        logger = config.get("logger", {})
+        if isinstance(logger, dict):
+            logger = dict({"transports": [spy]}, **logger)
+        await slpy.init(dict(config, logger=logger))
         slpy.get_logger("svc").info("m", **fields)
         return spy.entries[0]
 
@@ -138,3 +142,113 @@ async def test_an_inline_policy_follows_the_same_rules(run, policy):
     await run({})
     with pytest.raises(RetentionConfigurationError):
         slpy.get_logger("svc").with_retention(policy)
+
+
+# --- keys slpy does not know ---------------------------------------------------------
+
+@pytest.mark.parametrize("config, where, meant", [
+    ({"loging_matrix": {}}, "loging_matrix", "logging_matrix"),
+    ({"logger": {"levl": "info"}}, "logger.levl", "level"),
+    ({"masking": {"rule": []}}, "masking.rule", "rules"),
+    ({"context": {"custom_header": []}}, "context.custom_header", "custom_headers"),
+    ({"context": {"targets": {}}}, "context.targets", "outbound"),              # its name until 0.3.1
+    ({"context": {"propagation": {}}}, "context.propagation", "outbound"),
+    ({"observability": {"enable": False}}, "observability.enable", "enabled"),
+    ({"logging_matrix": {"eror": ["*"]}}, "logging_matrix.eror", "error"),
+    ({"masking": {"rules": [{"pattern": "^x$", "stategy": "token"}]}},
+     r"masking.rules\[0\].*stategy", "strategy"),
+    ({"masking": {"rules": [{"pattern": "^x$", "spec": {"unmask_strat": 2}}]}},
+     r"masking.rules\[0\].*spec.unmask_strat", "unmask_start"),
+], ids=str)
+async def test_an_unknown_key_stops_init_and_says_which_one_was_meant(run, config, where, meant):
+    with pytest.raises(ValueError, match="{}.*'{}'".format(where, meant)):
+        await run(config)
+    assert not slpy.is_initialized
+
+
+async def test_a_retention_policy_with_a_misspelled_unit_stops_init(run):
+    """It used to start, and every record went out with no `retention_until`."""
+    with pytest.raises(RetentionConfigurationError, match="SOX.*year.*'years'"):
+        await run({"retention_policies": {"SOX": {"year": 7}}})
+
+
+async def test_an_inline_policy_with_a_misspelled_unit_raises(run):
+    await run({})
+    with pytest.raises(RetentionConfigurationError, match="'years'"):
+        slpy.get_logger("svc").with_retention({"year": 7})
+
+
+async def test_every_unknown_key_is_named_at_once(run):
+    with pytest.raises(ValueError, match="(?s)logger.levl.*masking.rule"):
+        await run({"logger": {"levl": "info"}, "masking": {"rule": []}})
+
+
+async def test_a_key_that_resembles_nothing_lists_the_valid_ones(run):
+    with pytest.raises(ValueError, match="masking.zzz.*enable_default_rules"):
+        await run({"masking": {"zzz": 1}})
+
+
+async def test_a_matrix_set_at_runtime_follows_the_same_rule(run):
+    await run({})
+    with pytest.raises(ValueError, match="eror"):
+        slpy.reconfigure_logging_matrix({"eror": ["*"]})
+
+
+async def test_matrix_levels_are_still_read_in_any_case(run):
+    await run({"logging_matrix": {"INFO": ["*"], "Default": []}})
+
+
+async def test_the_names_the_application_chooses_are_never_unknown(run):
+    await run({
+        "context": {"inbound": {"partner-x": {"tenant": "X-Tenant"}},
+                    "outbound": {"kafka": {"tenant": "tenantId"}}},
+        "retention_policies": {"Whatever Name": {"days": 1}},
+    })
+
+
+# --- values of the wrong shape ---------------------------------------------------------
+
+@pytest.mark.parametrize("config, where", [
+    ({"logger": []}, "logger"),
+    ({"masking": None}, "masking"),
+    ({"context": "x"}, "context"),
+    ({"logging_matrix": ["info"]}, "logging_matrix"),
+    ({"retention_policies": ["SOX"]}, "retention_policies"),
+    ({"retention_policies": {"SOX": 7}}, "SOX"),
+    ({"context": {"custom_headers": "X-Tenant"}}, "context.custom_headers"),
+    ({"context": {"custom_headers": [1]}}, "context.custom_headers"),
+    ({"context": {"inbound": {"http": ["X-Id"]}}}, "context.inbound"),
+    ({"context": {"inbound": {"correlation_id": "X-Id"}}}, "context.inbound"),
+    ({"context": {"inbound": []}}, "context.inbound"),
+    ({"context": {"outbound": {"http": {"correlation_id": 1}}}}, "context.outbound"),
+    ({"masking": {"rules": {"pattern": "^x$"}}}, "masking.rules"),
+    ({"masking": {"rules": None}}, "masking.rules"),
+    ({"masking": {"exempt_transports": "ledger"}}, "masking.exempt_transports"),
+    ({"masking": {"max_depth": 0}}, "masking.max_depth"),
+    ({"masking": {"max_depth": "10"}}, "masking.max_depth"),
+    ({"masking": {"enable_default_rules": "no"}}, "masking.enable_default_rules"),
+    ({"masking": {"on_masking_error": "log"}}, "masking.on_masking_error"),
+    ({"masking": {"rules": [{"pattern": "^x$", "preserve_length": "no"}]}}, "preserve_length"),
+    ({"logger": {"on_log_failure": "log"}}, "logger.on_log_failure"),
+    ({"observability": {"enabled": "no"}}, "observability.enabled"),
+    ({"observability": {"transports": [Spy()]}}, r"observability.transports\[0\].*emit"),
+    ({"logger": {"transports": Spy()}}, "logger.transports"),
+    ({"logger": {"transports": [object()]}}, r"logger.transports\[0\].*log"),
+    ({"logger": {"transports": [Spy]}}, r"logger.transports\[0\].*Spy\(\)"),
+], ids=lambda value: value if isinstance(value, str) else "")
+async def test_a_value_of_the_wrong_shape_stops_init_and_is_named(run, config, where):
+    with pytest.raises(ValueError, match=where):
+        await run(config)
+    assert not slpy.is_initialized
+
+
+async def test_a_config_that_is_not_a_dict_stops_init(run):
+    with pytest.raises(ValueError, match="dict"):
+        await slpy.init(["logger"])
+    assert not slpy.is_initialized
+
+
+async def test_what_could_be_left_empty_still_can(run):
+    await run({"logging_matrix": None, "retention_policies": None,
+               "observability": {"transports": None},
+               "masking": {"on_masking_error": None}, "logger": {"on_log_failure": None}})

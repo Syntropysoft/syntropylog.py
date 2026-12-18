@@ -22,10 +22,13 @@ class StatsSnapshot:
     masking_failures: int
     uptime_seconds: float
     native_active: bool
-    #: Entries that could not be built at all (nothing reached a transport).
+    #: Entries that could not be built, or only in part.
     failed_entries: int = 0
     #: Caller fields dropped because the framework writes a field of that name.
     reserved_field_drops: int = 0
+    #: With `capture_stdlib`: records written through `logging` by a transport or a failure
+    #: hook while it worked. Emitting one would produce another, forever.
+    sink_log_drops: int = 0
 
 
 class SlpyStats:
@@ -37,6 +40,7 @@ class SlpyStats:
         self._transport_failures = 0
         self._failed_entries = 0
         self._reserved_field_drops = 0
+        self._sink_log_drops = 0
         self._reserved_reported: Set[str] = set()
         self._started_at = time.monotonic()
 
@@ -51,6 +55,10 @@ class SlpyStats:
     def incr_failed_entries(self) -> None:
         with self._lock:
             self._failed_entries += 1
+
+    def incr_sink_log_drops(self) -> None:
+        with self._lock:
+            self._sink_log_drops += 1
 
     def count_reserved_drops(self, names: Iterable[str]) -> List[str]:
         """Count each dropped field; return the names never reported before, so one
@@ -72,4 +80,5 @@ class SlpyStats:
                 native_active=native_active,
                 failed_entries=self._failed_entries,
                 reserved_field_drops=self._reserved_field_drops,
+                sink_log_drops=self._sink_log_drops,
             )

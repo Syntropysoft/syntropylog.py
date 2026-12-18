@@ -28,7 +28,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install
-        run: pip install -e ".[dev,fastapi]" httpx
+        run: pip install -e ".[dev,fastapi]" httpx uvicorn
 
       - name: Tests
         run: pytest -q -rs
@@ -87,6 +87,39 @@ jobs:
           cargo install cargo-audit --locked
           cargo audit --file slpy-native/Cargo.lock --deny warnings
 
+  package:
+    # The build used to run for the first time when publishing, with the tag already pushed.
+    # What gets installed here is the wheel and nothing else, from outside the checkout: the
+    # suite imports the working tree and cannot notice a module left out of the package.
+    name: Package (build + install)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Build and check
+        run: |
+          pip install build twine
+          python -m build
+          twine check --strict dist/*
+
+      - name: Install the wheel and log a line
+        run: |
+          python -m venv /tmp/installed
+          /tmp/installed/bin/pip install dist/*.whl
+          cp examples/04_masking.py /tmp/example.py
+          cd /tmp && /tmp/installed/bin/python example.py | tee out.txt
+          grep -q REDACTED out.txt
+
+      - name: Run the suite the sdist carries
+        run: |
+          mkdir /tmp/sdist && tar -xzf dist/*.tar.gz -C /tmp/sdist --strip-components=1
+          cd /tmp/sdist && pip install -e ".[dev]" && pytest -q
+
   floor:
     # `requires-python = ">=3.7"` is the declared floor and nothing verified it: the
     # publish workflow starts at 3.9. 3.7 is not available on ubuntu-latest — 22.04 is
@@ -139,7 +172,7 @@ jobs:
           restore-keys: ${{ runner.os }}-cargo-
 
       - name: Install
-        run: pip install -e ".[dev,fastapi]" httpx
+        run: pip install -e ".[dev,fastapi]" httpx uvicorn
 
       - name: Build and install slpy-native
         run: |

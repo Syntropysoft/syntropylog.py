@@ -42,7 +42,7 @@ esos 15 son justamente los que importan: 14 comparan el motor Rust contra el Pyt
 deriva entre motores) y 1 es el middleware FastAPI. Con todo instalado: **197 passed, 0 skipped**.
 
 ```
-pip install -e '.[dev,fastapi]' httpx
+pip install -e '.[dev,fastapi]' httpx uvicorn
 pip install maturin && maturin build --release -m slpy-native/Cargo.toml
 pip install --force-reinstall slpy-native/target/wheels/*.whl
 ```
@@ -110,16 +110,18 @@ son todos ASCII, así que **el fixture no atrapa esta deriva** — la atrapa
 tramo enmascarado en `MASK_DEFAULT_CAP_LENGTH = 8`. No aplica a `password`/`token`, que redactan
 entero — y ahí `mask_char` **también** se ignora, a propósito.
 
-**`docs/` describe una librería que no existe.** `data_masking.md`, `lifecycle.md` y
-`logger_matrix.md` son anteriores al refactor y documentan 11 métodos de fachada que nunca se
-publicaron. Llevan banner desde 2026-08-23. Fuente correcta hoy: `README.md` y el código.
-`slpy-refactor-plan.md` es histórico y se queda.
+**Los ejemplos de `docs/` se ejecutan.** `tests/test_docs.py` corre cada bloque `python` de las tres
+guías y compara lo que imprime con el bloque `json`/`text` que le sigue (reescritas el 2026-12-18;
+antes describían una librería que no existía). `slpy-refactor-plan.md` es histórico y se queda.
+
+**Una clave nueva de config se agrega en `SETTINGS`** (`slpy/config_check.py`) además de su dataclass:
+desde 2.2.0 `init()` rechaza lo que no esté ahí. También en `llms.txt`, que lo fija un test.
 
 **La exención de masking se declara en la config de la app, nunca en el transport.** El chequeo
 vive en `Logger._entry_for`, donde se conoce la identidad del sink; un transport no tiene forma de
 pedirla. ❌ NEVER mover esa decisión adentro de un transport ni de un adapter. Un nombre inexistente
 en `masking.exempt_transports` **revienta en `init()`** — olvidarse la clave enmascara, que es el
-error seguro. La exención saltea el masking y **nada más**: matrix y sanitizer siguen aplicando.
+error seguro. La exención saltea el masking y **nada más**: matrix, límites de tamaño y sanitizer siguen aplicando.
 
 **Retención: la fecha se calcula al emitir, nunca al bindear.** `with_retention()` devuelve un
 logger; si `retention_until` viviera en los bindings, un logger armado al arranque estamparía la

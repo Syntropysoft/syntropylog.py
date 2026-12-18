@@ -201,8 +201,10 @@ class PrettyConsoleTransport(Transport):
 
         # Key=value tail — everything except core fields
         pairs = []
+        exception = entry.get("exception")
+        traceback = exception if isinstance(exception, str) and "\n" in exception else None
         for k, v in entry.items():
-            if k in _CORE_FIELDS:
+            if k in _CORE_FIELDS or (k == "exception" and traceback is not None):
                 continue
             if isinstance(v, dict):
                 pairs.append(f"{k}={dumps(v)}")
@@ -216,6 +218,7 @@ class PrettyConsoleTransport(Transport):
             f"{_DIM}{service:<20}{_RESET}"
             f"{message}"
             f"{_DIM}{tail}{_RESET}"
+            + (f"\n{traceback}" if traceback is not None else "")
         )
 
 

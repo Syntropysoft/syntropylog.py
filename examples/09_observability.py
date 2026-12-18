@@ -44,6 +44,7 @@ async def example_http():
     await slpy.init({
         "logger": {"level": "info"},
         "observability": {"transports": [obs]},
+        "context": {"outbound": {"http": {"correlation_id": "X-Correlation-ID"}}},
     })
 
     async with slpy.context(correlation_id="req-001", trace_id="trace-xyz"):
@@ -66,7 +67,8 @@ async def example_multi_target():
         "logger": {"level": "info"},
         "observability": {"transports": [obs]},
         "context": {
-            "targets": {
+            "outbound": {
+                "http":  {"correlation_id": "X-Correlation-ID"},
                 "kafka": {"correlation_id": "correlationId", "trace_id": "traceId"},
                 "s3":    {"correlation_id": "Correlation_ID"},
                 "azure": {"correlation_id": "CorrelationID",  "trace_id": "TraceID"},
