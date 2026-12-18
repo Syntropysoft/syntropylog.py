@@ -22,6 +22,7 @@ Plain ASGI, nothing imported from Starlette: the endpoint runs in the request's 
 and streaming responses are not buffered.
 """
 
+import re
 import uuid
 from typing import Any, Awaitable, Callable, Dict, List, MutableMapping, Optional, Tuple
 
@@ -38,16 +39,32 @@ def _inbound_value(headers: Dict[str, str], name: str, limit: int) -> Optional[s
     return value
 
 
+# W3C Trace Context: version-traceid-parentid-flags, hex only, exact lengths.
+_TRACEPARENT = re.compile(r"[\da-f]{2}-([\da-f]{32})-[\da-f]{16}-[\da-f]{2}", re.IGNORECASE | re.ASCII)
+
+
+def _trace_id(traceparent: str) -> Optional[str]:
+    """The trace id of a `traceparent`, lowercase. None when it is malformed or all
+    zeros, which the spec says to ignore."""
+    match = _TRACEPARENT.fullmatch(traceparent.strip())
+    if match is None or set(match.group(1)) == {"0"}:
+        return None
+    return match.group(1).lower()
+
+
 def _request_fields(
-    headers: Dict[str, str], inbound: Dict[str, str], custom_headers: List[str], limit: int
+    headers: Dict[str, str], inbound: Dict[str, str], custom_headers: List[str], limit: int,
+    parse_traceparent: bool,
 ) -> Tuple[Dict[str, Any], Dict[str, str]]:
     """The context fields of a request, and the subset that came from `inbound` (the
-    ones echoed on the response). Only a missing `correlation_id` is generated."""
+    ones echoed on the response). Only `correlation_id` never stays empty: with no usable
+    header it is the trace id of `traceparent`, else a new UUID."""
     mapped: Dict[str, str] = {}
     for field_name, header_name in inbound.items():
         value = _inbound_value(headers, header_name, limit)
         if value is None and field_name == "correlation_id":
-            value = str(uuid.uuid4())
+            trace_id = _trace_id(headers.get("traceparent", "")) if parse_traceparent else None
+            value = trace_id or str(uuid.uuid4())
         if value is not None:
             mapped[field_name] = value
 
@@ -104,7 +121,8 @@ class SyntropyMiddleware:
             headers.setdefault(name.decode("latin-1").lower(), value.decode("latin-1"))
 
         fields, mapped = _request_fields(
-            headers, inbound, config.custom_headers, config.max_inbound_length
+            headers, inbound, config.custom_headers, config.max_inbound_length,
+            config.parse_traceparent,
         )
         # Echoed under the outbound HTTP wire name, if one is configured.
         echoed = {outbound.get(name, inbound[name]): value for name, value in mapped.items()}

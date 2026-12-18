@@ -138,6 +138,11 @@ def test_the_sanitizer_cleans_c1_controls():
     assert clean("a\x9b31mb\x85c") == "abc"
 
 
+def test_the_fast_check_agrees_with_the_definition_of_a_control():
+    from slpy.sanitize import _CONTROL, _is_control
+    assert all(bool(_CONTROL.search(chr(n))) == _is_control(chr(n)) for n in range(0x3000))
+
+
 def test_the_sanitizer_cleans_tuples_and_keys():
     assert clean_tree({"a\x1b[2J": ("\x1b[31mx",)}) == {"a": ("x",)}
 

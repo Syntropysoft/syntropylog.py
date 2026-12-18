@@ -75,6 +75,6 @@ __all__ = [
     "ReservedFieldError",
 ]
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 __author__ = "Syntropysoft"
 __license__ = "Apache-2.0"

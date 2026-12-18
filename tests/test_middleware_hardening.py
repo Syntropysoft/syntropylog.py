@@ -135,3 +135,44 @@ async def test_a_handled_error_carries_the_header_with_add_middleware(spy):
     await start(spy)
     response = TestClient(api).get("/down", headers={"X-Correlation-ID": "req-1"})
     assert (response.status_code, response.headers["x-correlation-id"]) == (503, "req-1")
+
+
+# --- W3C traceparent, resolved as SyntropyLog does -----------------------------------
+
+TRACE = "4bf92f3577b34da6a3ce929d0e0e4736"
+TRACEPARENT = "00-%s-00f067aa0ba902b7-01" % TRACE
+
+
+async def test_the_trace_id_is_the_correlation_id_when_there_is_no_other(spy):
+    await start(spy)
+    headers = await request(ok, {"traceparent": TRACEPARENT.upper()})
+    assert spy.entries[0]["correlation_id"] == TRACE
+    assert headers["x-correlation-id"] == TRACE
+
+
+async def test_the_declared_header_wins_over_traceparent(spy):
+    await start(spy)
+    await request(ok, {"X-Correlation-ID": "mine", "traceparent": TRACEPARENT})
+    assert spy.entries[0]["correlation_id"] == "mine"
+
+
+async def test_a_declared_header_over_the_cap_falls_back_to_traceparent(spy):
+    await start(spy)
+    await request(ok, {"X-Correlation-ID": "A" * 129, "traceparent": TRACEPARENT})
+    assert spy.entries[0]["correlation_id"] == TRACE
+
+
+@pytest.mark.parametrize("value", [
+    "", "garbage", "00-" + "0" * 32 + "-00f067aa0ba902b7-01", TRACEPARENT + "-extra",
+    TRACEPARENT[:-1], TRACEPARENT.replace("4", "g"), TRACEPARENT + "\n" + TRACE,
+])
+async def test_an_invalid_traceparent_is_ignored(spy, value):
+    await start(spy)
+    await request(ok, {"traceparent": value})
+    assert len(spy.entries[0]["correlation_id"]) == 36
+
+
+async def test_traceparent_can_be_turned_off(spy):
+    await start(spy, parse_traceparent=False)
+    await request(ok, {"traceparent": TRACEPARENT})
+    assert len(spy.entries[0]["correlation_id"]) == 36

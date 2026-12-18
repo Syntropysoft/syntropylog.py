@@ -24,99 +24,86 @@
 
 ---
 
-## What's new in 2.1.0
+## What's new in 2.2.0
 
-Everything here comes from one review of slpy against its siblings, SyntropyLog (Node) and sl4n
-(.NET). It changes what some applications emit and what `init()` accepts, so read *Migrating*
-before upgrading.
+slpy now reaches the logs it did not write, puts a ceiling on the size of a line, and refuses a
+configuration it does not understand. The last two change what existing applications do, so read
+*Migrating* before upgrading.
 
-### Migrating from 2.0.0
+### Migrating from 2.1.0
 
-- **More field names are masked by default.** `credential`, `session_id`, `connection_string`,
-  `wallet_location` and their camelCase forms are now `[REDACTED]`; any name containing `phone`,
-  `ssn`, `social_security` or `credit_card` is masked as that identifier. Matching is by substring,
-  so `className` (cla·ssN·ame) has its digits masked too. To keep such a field readable, declare a
-  rule for it: your rules now win.
-- **Your rules come before the default ones.** A rule that used to lose to a default one now
-  decides its field. Review any custom rule whose pattern also matches `email`, `phone`, `token`…
-- **A field of yours cannot replace one of slpy's:** `level`, `message`, `timestamp`, `service`,
-  `retention`, `retention_class`, `retention_days`, `retention_until`. In context, `child()` or a
-  log call, yours is dropped, counted and reported once per name. Rename the field.
-- **`init()` refuses configurations it used to accept and not honour.** The list is under *Fixed —
-  configuration*. Try your production config in a test before deploying.
-- **Transport failures you never saw will now be counted.** `transport_failures` may go up and
-  `on_log_failure` may start firing: those entries were already being lost.
-- **`on_log_failure(exc, transport)` can receive `transport=None`,** when no transport is to blame.
-  A hook that reads `transport.name` must allow for it.
-- **`AdapterTransport.log()` and the console transports raise when they fail,** for code that calls
-  them directly. Through a logger nothing changes: a log call still never raises.
-- **An inbound header longer than 128 characters is discarded.** Raise
-  `context.max_inbound_length`, or set it to `0`, if your ids are longer.
-- **`set_level()` also reaches loggers made with `child()`,** which used to keep the old level.
+- **`init()` refuses keys it does not know.** They used to be ignored, so a config with a leftover or
+  misspelled key stops starting. The error names every one and the closest valid key. Start your
+  production config in a test before deploying. `context.propagation` and `context.targets`, from
+  before 0.3.1, are `context.outbound`: if you still have them, your headers were not being sent.
+- **Texts over 500 characters are cut,** and lists over 1000 items and dicts over 500 keys too. If you
+  log long bodies or SQL, raise `logger.max_string_length`, `max_list_items` and `max_dict_keys`; `0`
+  turns each one off. An audit ledger gets cut values too.
+- **A dict or list more than 10 levels down is now `[MAX_DEPTH]`.** Raise `masking.max_depth` if you
+  log deeper structures.
+- **`correlation_id` can now be a trace id.** A request with no usable correlation header but with
+  a W3C `traceparent` gets that trace id, 32 hex characters, where it used to get a new UUID. Set
+  `context.parse_traceparent` to `False` to keep the old behaviour.
+- Python's own `logging` is left alone until you turn `capture_stdlib` on.
 
-### Fixed — entries that were lost in silence
+### Added — `logger.capture_stdlib`
 
-- `DurableFileTransport` around an `AdapterTransport`, the combination the README recommends for
-  audit logs, lost every entry of an outage: the adapter swallowed the error and the spool never
-  heard of it. The failure now reaches the spool, async executors included.
-- A failing `executor` or `formatter` is counted and reported. An async one is too, when its task
-  ends.
-- The console lost any line holding a `datetime`, `UUID`, `Decimal`, `set` or exception. They are
-  written as text.
-- `NaN` and `Infinity` produced invalid JSON. They are written as `"NaN"`, `"Infinity"` and
-  `"-Infinity"`.
-- A cyclic value is written as `[Circular]`, and text that stdout cannot encode is escaped.
-- A truncated line in the spool, what a crash mid-write leaves, stopped the application from
-  starting. It is skipped, and the entry written after it is no longer glued to it.
-- With a spool that could not be written, a recovered sink was never tried again.
-- The spool is rewritten atomically.
+uvicorn, SQLAlchemy, httpx and nearly every library write through Python's `logging`, and those
+lines went out as they were: another format, no context, no masking. With
+`'logger': {'capture_stdlib': True}` they go through the same pipeline as your own.
 
-### Fixed — masking
+- **It is off by default, and when on it takes over.** The handlers already installed, uvicorn's
+  included, stop writing until `shutdown()` puts them back. Otherwise every line would keep an
+  unmasked copy.
+- **`extra={…}` and named arguments are fields**, so they are masked. A named argument is masked in
+  the message too: `'user %(email)s'` goes out as `user j***@example.com`.
+- **Positional arguments are free text**, like any message: `'user %s'` goes out as written. This
+  includes uvicorn's access line, which carries the query string.
+- **An exception travels whole**, with its traceback, in `exception`. A masking rule for that name
+  redacts it.
+- `critical` becomes `error`. slpy's level decides what comes in, and `set_level()` reaches it.
+- What a transport, or the library it uses, logs while delivering is dropped and counted in
+  `get_stats().sink_log_drops`: emitted, each line would produce another.
 
-- The default rules cover every field name SyntropyLog's do, asserted against a fixture its own
-  engine generates, in both the Rust and the Python engine.
-- `add_rule()` puts the rule before the defaults too, and keeps the Rust engine.
-- `spec` and `custom_mask` in a config rule were ignored, and the field was redacted some other
-  way. They now work.
+### Added — `traceparent`
 
-### Fixed — the logger
+The web middleware resolves `correlation_id` in SyntropyLog's order: your declared header, then
+`traceparent`, then a new UUID.
 
-- `logger.info('m', level=…)` and `message=…` raised `TypeError` out of a log call.
-- Context, bindings and call fields could forge `service`, `timestamp` or the retention policy.
-- A field called `_force` bypassed the log level.
-- An entry that cannot be built is counted in `failed_entries`. It used to raise.
-- `set_level()` and `reconfigure_logging_matrix()` did not reach derived loggers.
-- The sanitizer now covers field names, tuples and the C1 control characters (`\x9b` is a
-  one-character escape sequence).
+### Added — a ceiling on the size of a line
+
+A 5 MB text went out whole, and a list of 200,000 objects held the application for a third of a
+second inside one log call.
+
+- **A text keeps 500 characters** and ends in `...`, the message included. So does a value that is
+  written as text, such as an exception or bytes.
+- **`exception` is never cut.** The error is at the end of a traceback.
+- **A list keeps 1000 items and a dict 500 keys,** as in SyntropyLog, with a note of how many were
+  omitted. The fields slpy writes do not count and are never the ones left out.
+- Values are masked whole and cut afterwards.
 
 ### Fixed — configuration
 
-`init()` now raises, naming the entry, for:
+- **A misspelled key stops `init()`** instead of being ignored, in every section, in masking rules and
+  their `spec`, in matrix levels and in retention policies. `'masking': {'rule': [...]}` used to start
+  and send the field out in clear; `{'year': 7}` gave records no `retention_until`.
+- **So does a value of the wrong shape:** `custom_headers: 'X-Tenant'` was read letter by letter, and
+  an `inbound` list would have failed on every request.
 
-- a masking rule without a usable `pattern`, or with an invalid `strategy`, `spec`, `mask_char` or
-  `custom_mask`. An empty pattern used to redact the whole entry;
-- a retention window that is negative, fractional, not a number, or ends past the year 9999. The
-  last one used to raise from the log call. Inline policies follow the same rules, in
-  `with_retention()`;
-- a `logging_matrix` level that is not a list of names, which dropped all context;
-- two fields sent under the same outbound header, compared ignoring case.
+### Fixed — masking
 
-`set_level()` refuses a level that does not exist.
+- **A sensitive field more than `masking.max_depth` levels down went out in clear,** in both engines.
+  A dict or a list below that depth is now replaced by `[MAX_DEPTH]`, as SyntropyLog does.
 
-### Fixed — the web middleware
+### Changed
 
-- A request served before `init()` got a 500. It passes through.
-- The response header is added to the streamed response itself, and one the application set wins.
-- It is plain ASGI and imports nothing from Starlette. Wrap the finished app,
-  `app = SyntropyMiddleware(app)`, when the 500 of an unhandled exception must carry the header.
-
-### Added
-
-- `context.max_inbound_length`, 128 by default.
-- `DurableFileTransport(on_outage_started=…, on_backlog_drained=…, on_corrupt_line=…)`.
-- `get_stats().failed_entries` and `get_stats().reserved_field_drops`.
-- `ReservedFieldError`, handed to `on_log_failure` and never raised.
-- `MASK_KEYS['credential']`.
+- `docs/` is rewritten. The three guides described a library that never shipped; now every example in
+  them runs in the test suite. So does every script in `examples/`, and number 09 is fixed: it
+  configured `context.targets` and printed empty headers.
+- `PrettyConsoleTransport` writes a traceback on its own lines, below the entry.
+- A log call costs about a third less than in 2.1.0, with the size limits on: the control-character
+  check, which 2.1.0 made slower by also covering field names, now runs as one compiled expression.
+- A value that contains itself is written as `[Circular]` where it repeats, for every transport.
 
 Earlier versions: [CHANGELOG.md](CHANGELOG.md).
 
@@ -186,7 +173,7 @@ An optional Rust engine (`slpy-native`) accelerates masking when installed, with
 | | logging / structlog / loguru | slpy |
 |---|---|---|
 | **Category** | logger | observability pipeline (matrix → masking → sanitization → routing) |
-| **PII masking** | bring your own processors | built in, by field name, at any depth — optional **Rust engine** |
+| **PII masking** | bring your own processors | built in, by field name, nested data included — optional **Rust engine** |
 | **Correlation IDs** | you thread them, per service | automatic via `contextvars`, declared once |
 | **Per-level field control** | manual | declarative **Logging Matrix** |
 | **Retention / audit routing** | DIY | first-class — `with_retention` + a restart-surviving durable transport |
@@ -284,6 +271,25 @@ logger.audit('visible')  # always emitted
 
 ---
 
+## Capturing Python's `logging`
+
+Most of what a service writes comes from its libraries, through Python's own `logging`. One switch sends it through slpy:
+
+```python
+await slpy.init({'logger': {'capture_stdlib': True}})
+
+logging.getLogger('sqlalchemy.engine').info('login', extra={'email': 'john@example.com'})
+# → {"level":"info","message":"login","service":"sqlalchemy.engine","email":"j***@example.com", …}
+```
+
+While slpy is initialized, the handlers that were installed do not write, and `shutdown()` puts them back. Three things to know:
+
+- **Call `init()` after the rest of the logging is configured,** in FastAPI's `lifespan` for uvicorn. A logger that gets a handler of its own later is not captured.
+- **Masking is by field name here too.** `extra={…}` and named arguments have names. A positional `%s` is free text, and uvicorn's access line holds the whole query string: silence it with `logging.getLogger('uvicorn.access').disabled = True` if yours carries secrets.
+- **A transport cannot write through `logging`.** Its records are dropped, or each would produce another. Give it the file or the handler directly. A library that logs from its own background thread escapes that guard, so raise that library's level.
+
+---
+
 ## Context propagation
 
 slpy uses Python's native `contextvars` — the same mechanism as `AsyncLocalStorage` in Node.js. Context propagates correctly across `asyncio.gather()`, `asyncio.create_task()`, and thread-pool executors. Concurrent requests are fully isolated.
@@ -312,7 +318,7 @@ One line wires automatic context extraction into every request (`pip install slp
 }
 ```
 
-An inbound value longer than `context.max_inbound_length` (128 characters) is discarded, never cut, and a discarded `correlation_id` is generated again. With `add_middleware`, the 500 of an unhandled exception leaves without the correlation header, because Starlette answers it outside every middleware. Wrap the finished app instead if you need it there: `app = SyntropyMiddleware(app)`.
+An inbound value longer than `context.max_inbound_length` (128 characters) is discarded, never cut, and a discarded `correlation_id` is resolved again: from the trace id of a W3C `traceparent`, or else a new UUID (`context.parse_traceparent: False` skips the first). With `add_middleware`, the 500 of an unhandled exception leaves without the correlation header, because Starlette answers it outside every middleware. Wrap the finished app instead if you need it there: `app = SyntropyMiddleware(app)`.
 
 ### Propagation headers
 
@@ -329,7 +335,7 @@ Every call also emits an `OutboundEvent` on a separate observability channel (ne
 
 ## Data masking
 
-Masking runs automatically on every entry before it reaches any transport — **identically in the Rust engine and the Python fallback** (one rule set, asserted equal by a shared parity test). Rules match **field names** at any depth; once a key matches, everything beneath it is masked — nested dicts, lists, and non-string scalars included.
+Masking runs automatically on every entry before it reaches any transport — **identically in the Rust engine and the Python fallback** (one rule set, asserted equal by a shared parity test). Rules match **field names**, nested ones included; once a key matches, everything beneath it is masked — dicts, lists, and non-string scalars. Below `masking.max_depth` (10 levels) a dict or list is replaced by `[MAX_DEPTH]`, so nothing goes out unmasked.
 
 > **Masking matches the field _name_, not the content.** It masks the value of fields whose key matches a rule; it does **not** scan free-text strings or the log message for PII. Put sensitive data in keyed fields — **log-data quality is the caller's responsibility.**
 
@@ -425,7 +431,7 @@ masked, silently, exactly where the truth was required. Forgetting the key masks
 errs safe.
 
 It skips masking and **nothing else**. The Logging Matrix already decided which context fields
-exist, and the sanitizer still runs — a forged log line is a forged log line whether or not the
+exist, the size limits apply, and the sanitizer still runs — a forged log line is a forged log line whether or not the
 values are masked. Both are pinned by test. Cost when unused is zero: the second entry is built
 only if a sink is declared exempt.
 
@@ -607,7 +613,8 @@ stats = slpy.get_stats()
 stats.logs_processed      # entries emitted
 stats.transport_failures  # transport.log() raised (isolated — healthy sinks unaffected)
 stats.masking_failures    # masking failed (safe payload emitted instead)
-stats.failed_entries      # the entry could not be built (nothing was emitted)
+stats.failed_entries      # the entry could not be built, or only in part
+stats.sink_log_drops      # capture_stdlib: what a sink logged while delivering
 stats.reserved_field_drops  # your fields dropped for having the name of one of slpy's
 stats.uptime_seconds
 stats.native_active       # True when the Rust masking engine is in use
@@ -623,6 +630,18 @@ await slpy.init({
 ```
 
 **Log-injection defense:** ANSI escape sequences and control characters are stripped from every string value and field name before transports — a crafted `user_agent` can't fake a log line, clear an operator's terminal, or smuggle escape codes into a log viewer.
+
+**A ceiling on the size of a line.** One careless `logger.info('Response', body=body)` should not write 5 MB or stall the application. A text keeps 500 characters, a list 1000 items and a dict 500 keys; what is cut says so. `exception` is never cut, because the error is at the end of a traceback:
+
+```python
+'logger': {
+    'max_string_length': 500,   # 0 turns a limit off
+    'max_list_items': 1000,
+    'max_dict_keys': 500,
+}
+```
+
+**A configuration does what it says, or `init()` refuses it.** A misspelled key or a value of the wrong shape raises `ValueError` before anything starts, with every problem listed: `masking.rule is not a key slpy knows. Did you mean 'rules'?`
 
 Runtime changes without restart: `slpy.set_level('debug')` and `slpy.reconfigure_logging_matrix({...})`.
 
@@ -696,16 +715,17 @@ It is the component that makes every log line correct, consistent, and safe befo
 | Feature | One-liner | Where |
 |---|---|---|
 | **Logging Matrix** | Whitelist of context fields per level; `'*'` wildcard, `default` fallback, runtime reconfigure | `logging_matrix` config |
-| **MaskingEngine** | By field name at any depth; non-strings and nested values under a sensitive key included; `MASK_KEYS` + `mask_pattern()` | `masking` config |
+| **MaskingEngine** | By field name, nested included; non-strings and nested values under a sensitive key included; `MASK_KEYS` + `mask_pattern()` | `masking` config |
 | **Native engine (Rust)** | Same semantics as Python, parity-locked; auto-detected | [build from source](#working-on-slpy) |
 | **Universal Adapter** | One `executor` → any backend | `AdapterTransport` + `UniversalAdapter` |
 | **DurableFileTransport** | Self-emptying disk spool; survives outages and restarts; at-least-once | `slpy.durable` |
 | **Retention policies** | Named compliance policies stamped per entry, matrix-proof | `retention_policies` config + `with_retention()` |
 | **Fluent API** | `child`, `with_meta`, `with_retention`; `audit` level always emits | `Logger` |
 | **Context propagation** | `contextvars` scopes; per-source inbound / per-target outbound wire names | `slpy.context()` / `context` config |
+| **stdlib capture** | Library logs (uvicorn, SQLAlchemy…) through the same pipeline; opt-in | `logger.capture_stdlib` |
 | **FastAPI / ASGI** | One-line middleware extracts declared headers into context | `slpy-log[fastapi]` |
 | **Observability channel** | `OutboundEvent` on every `get_propagation_headers()` — separate transports, never masked | `observability` config |
-| **Safety boundary** | ANSI/control-char stripping; per-transport isolation; guarded hooks | built in |
+| **Safety boundary** | ANSI/control-char stripping; size limits; strict configuration; per-transport isolation; guarded hooks | built in |
 | **Self-observability** | `get_stats()` — processed/failure counters, uptime, engine in use | `slpy.get_stats()` |
 | **Testing toolkit** | `SpyTransport` — assert on emitted, masked entries | `slpy.testing` |
 
@@ -715,7 +735,7 @@ It is the component that makes every log line correct, consistent, and safe befo
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -e '.[dev,fastapi]' httpx maturin
+.venv/bin/pip install -e '.[dev,fastapi]' httpx uvicorn maturin
 .venv/bin/maturin build --release -m slpy-native/Cargo.toml -i .venv/bin/python
 .venv/bin/pip install --force-reinstall slpy-native/target/wheels/*.whl
 git config core.hooksPath .githooks
@@ -757,7 +777,7 @@ suite going red.
 ## Documentation & examples
 
 - **[Data masking](docs/data_masking.md)** · **[Logging matrix](docs/logger_matrix.md)** · **[Lifecycle](docs/lifecycle.md)** · **[Architecture & design decisions](docs/slpy-refactor-plan.md)**
-- **Runnable examples** (`examples/01`–`09`): basic setup, named loggers + `child()`, context propagation, masking, `with_meta` + audit, FastAPI middleware, pretty console, adapter transport fanout, observability events.
+- **Runnable examples** (`examples/01`–`10`): basic setup, named loggers + `child()`, context propagation, masking, `with_meta` + audit, FastAPI middleware, pretty console, adapter transport fanout, observability events, stdlib capture.
 - **The family:** [SyntropyLog (Node.js)](https://www.npmjs.com/package/syntropylog) — the reference implementation · [sl4n (.NET)](https://www.nuget.org/packages/sl4n/)
 
 ```bash

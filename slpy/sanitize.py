@@ -9,10 +9,15 @@ Pure functions only. The common (clean) path returns the same object it
 received — nothing is allocated when there is nothing to remove.
 """
 
+import re
 from typing import Any
 
 _ESC = "\x1b"
 _CSI = "\x9b"      # the one-character form of ESC [
+
+# The same characters as `_is_control`. Every string and field name of every entry is
+# checked, so the check runs in C instead of one Python call per character.
+_CONTROL = re.compile("[\x00-\x1f\x7f-\x9f]")
 
 
 def _is_control(ch: str) -> bool:
@@ -35,7 +40,7 @@ def _skip_ansi(value: str, esc_index: int) -> int:
 
 def clean(value: str) -> str:
     """Strip control chars and ANSI sequences. Same reference when clean."""
-    if not any(_is_control(ch) for ch in value):
+    if _CONTROL.search(value) is None:
         return value
 
     out = []
@@ -51,22 +56,36 @@ def clean(value: str) -> str:
     return "".join(out)
 
 
-def clean_tree(value: Any, depth: int = 10) -> Any:
-    """Recursively sanitize every string in a structure. Same reference on
-    the all-clean path. Depth-bounded like the masking walk."""
-    if isinstance(value, str):
+_CUT = "..."
+
+
+def _clean_and_cut(value: str, limit: int) -> str:
+    """`clean`, keeping `limit` characters (0 is no limit). The mark goes on after cleaning:
+    a cut can split an escape sequence, and what is left of it would take the mark along."""
+    if limit <= 0 or len(value) <= limit:
         return clean(value)
+    if limit <= len(_CUT):
+        return clean(value[:limit])
+    return clean(value[:limit - len(_CUT)]) + _CUT
+
+
+def clean_tree(value: Any, depth: int = 10, max_string: int = 0) -> Any:
+    """Recursively sanitize every string in a structure, cutting the ones over
+    `max_string`. Same reference when there is nothing to do. Depth-bounded like the
+    masking walk. Field names are cleaned and never cut: two could become one."""
+    if isinstance(value, str):
+        return _clean_and_cut(value, max_string)
     if depth <= 0:
         return value
     if isinstance(value, dict):
         pairs = [
-            (clean(k) if isinstance(k, str) else k, clean_tree(v, depth - 1))
+            (clean(k) if isinstance(k, str) else k, clean_tree(v, depth - 1, max_string))
             for k, v in value.items()
         ]
         same = all(k is a and v is b for (k, v), (a, b) in zip(pairs, value.items()))
         return value if same else dict(pairs)
     if isinstance(value, (list, tuple)):
-        items = [clean_tree(v, depth - 1) for v in value]
+        items = [clean_tree(v, depth - 1, max_string) for v in value]
         if all(a is b for a, b in zip(items, value)):
             return value
         return items if isinstance(value, list) else tuple(items)

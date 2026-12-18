@@ -1,379 +1,123 @@
-# SyntropyLog Python - Data Masking Engine
+# Data masking
 
-> ⚠️ **Stale — this document predates the slpy refactor and does not describe the shipped library.**
->
-> It documents a facade that does not exist (`syntropy_log.add_masking_rule`, `mask_data`,
-> `get_masking_stats`, module-level `syntropy_log.info`), a flatten/unflatten architecture the
-> engine does not use (masking is a depth-bounded recursive walk — `_mask_tree` in
-> `slpy/masking.py`), and outputs that are only half right: the card and SSN examples happen to
-> match what slpy emits since it adopted the family's `MaskSpec`, while `j***e@example.com` never
-> did (it is `j***@example.com`) and a password is `[REDACTED]`, not a run of asterisks. The
-> `preserve_length=True` / `False` pairs showing identical output documented a flag that was dead
-> config at the time; it is live now and the two differ.
->
-> Accurate today: `README.md` (§ Masking), `slpy/mask_spec.py` and `tests/mask-parity-cases.json`.
-> Rewrite tracked in `PARITY-ROADMAP.md`.
+slpy masks by **field name**. When a name matches a rule, its value is masked, with everything
+nested under it, before any transport sees the entry. Values are never scanned: an email inside the
+message, or under a name no rule matches, goes out as written.
 
+Every example here runs in the test suite, and the output shown is what it prints.
 
-## 🎯 Overview
-
-El **DataMaskingEngine** es un motor de enmascaramiento ultra-rápido que utiliza la estrategia de **aplanado JSON** para procesar cualquier estructura de datos compleja con velocidad extrema.
-
-## 🚀 Estrategia del Aplanador JSON
-
-### ✅ **Ventajas de la Estrategia:**
-
-1. **Velocidad Extrema** - Procesamiento lineal O(n)
-2. **Simplicidad** - Reglas simples en estructura plana
-3. **Flexibilidad** - Cualquier profundidad se maneja igual
-4. **Performance** - Sin recursión compleja
-
-### 🔄 **Proceso de Aplanado:**
+## The default rules
 
 ```python
-# Objeto complejo original
-{
-    "user": {
-        "profile": {
-            "credit_card": "4111-1111-1111-1111",
-            "ssn": "123-45-6789"
-        },
-        "orders": [
-            {"payment": {"card": "5555-5555-5555-5555"}},
-            {"payment": {"card": "6666-6666-6666-6666"}}
-        ]
-    }
-}
+import asyncio
+from slpy import slpy
 
-# Aplanado (velocidad extrema)
-{
-    "user.profile.credit_card": "4111-1111-1111-1111",
-    "user.profile.ssn": "123-45-6789", 
-    "user.orders.0.payment.card": "5555-5555-5555-5555",
-    "user.orders.1.payment.card": "6666-6666-6666-6666"
-}
+async def main():
+    await slpy.init()
+    log = slpy.get_logger('shop')
+    log.info('Signup', email='john@example.com', password='hunter2', phone='+1 (555) 123-4567')
+    log.info('Paid', card={'card_number': '4111-1111-1111-1234', 'holder': 'J. Doe'}, amount=299.9)
+    log.info('Login', auth={'user': 'john', 'attempts': 3})
+    await slpy.shutdown()
 
-# Enmascarado
-{
-    "user.profile.credit_card": "****-****-****-1111",
-    "user.profile.ssn": "***-**-6789",
-    "user.orders.0.payment.card": "****-****-****-5555", 
-    "user.orders.1.payment.card": "****-****-****-6666"
-}
+asyncio.run(main())
 ```
 
-## 🏗️ Arquitectura del Motor
+```json
+{"level":"info","message":"Signup","timestamp":"…","service":"shop","email":"j***@example.com","password":"[REDACTED]","phone":"+* (***) ***-4567"}
+{"level":"info","message":"Paid","timestamp":"…","service":"shop","card":{"card_number":"****-****-****-1234","holder":"J. Doe"},"amount":299.9}
+{"level":"info","message":"Login","timestamp":"…","service":"shop","auth":{"user":"[REDACTED]","attempts":"[REDACTED]"}}
+```
 
-### Componentes Principales
+Identifiers (email, card, SSN, phone) keep enough to recognize them. Credentials keep nothing, not
+even their length. The README has [the table of names](../README.md#data-masking).
 
-1. **Flattener** - Aplana objetos complejos a estructura lineal
-2. **Rule Engine** - Aplica reglas de enmascaramiento
-3. **Strategy Handlers** - Maneja diferentes tipos de datos sensibles
-4. **Unflattener** - Reconstruye la estructura original
+The rules match **part** of a name, so `user_password` is masked, and so is `keyboard`, which
+contains `key`. To let one through, write a rule of your own for it.
 
-### Estrategias de Enmascaramiento
+## Your own rules
+
+They are tried first, in the order you write them, and the first match decides. A rule is a pattern
+(a regular expression, matched ignoring case) and one way to mask:
+
+| Key | Masks with |
+| :-- | :-- |
+| `strategy` | A built-in: `email`, `credit_card`, `ssn`, `phone`, `password`, `token`. The default is `token`. |
+| `spec` | A description of the mask, below. |
+| `custom_mask` | A function from text to text. It keeps masking on the Python engine. |
 
 ```python
-class MaskingStrategy(Enum):
-    CREDIT_CARD = "credit_card"    # Tarjetas de crédito
-    SSN = "ssn"                    # Números de seguridad social
-    EMAIL = "email"                # Direcciones de email
-    PHONE = "phone"                # Números de teléfono
-    PASSWORD = "password"          # Contraseñas
-    TOKEN = "token"                # Tokens de autenticación
-    CUSTOM = "custom"              # Función personalizada
+import asyncio
+from slpy import slpy
+
+async def main():
+    await slpy.init({'masking': {'rules': [
+        {'pattern': r'^cuit$', 'spec': {'scope': 'digits', 'unmask_end': 1}},
+        {'pattern': r'^iban$', 'spec': {'unmask_start': 4, 'unmask_end': 2}},
+        {'pattern': r'^keyboard$', 'custom_mask': lambda text: text},
+    ]}})
+    slpy.get_logger('shop').info('Sale', cuit='20-12345678-9', iban='ES9121000418', keyboard='qwerty')
+    await slpy.shutdown()
+
+asyncio.run(main())
 ```
 
-## 🎛️ Configuración y Uso
+```json
+{"level":"info","message":"Sale","timestamp":"…","service":"shop","cuit":"**-********-9","iban":"ES91******18","keyboard":"qwerty"}
+```
 
-### 1. Configuración Básica
+A `spec` has these keys, all optional. An empty one masks every character.
+
+| Key | Default | |
+| :-- | :-- | :-- |
+| `redact` | `False` | Replace the whole value with `[REDACTED]`. Wins over the rest. |
+| `unmask_start`, `unmask_end` | `0` | Characters left readable at each end; digits with `scope: 'digits'`. |
+| `scope` | `'all'` | `'digits'` masks only digits and keeps the separators. |
+| `keep_after` | none | Keep everything from this text on, such as the `@` of an email. |
+| `mask_char` | `'*'` | |
+| `preserve_length` | `True` | `False` caps the masked part at 8 characters. |
+
+`init()` refuses a rule it cannot honour and says which one: a misspelled key, an invalid pattern, or
+a pattern that could take exponential time.
+
+## A sink that needs the real values
+
+An audit ledger may have to keep what the console must not show. Name that transport in the
+application's config:
 
 ```python
-# Al inicializar el framework
-config = {
-    'masking': {
-        'rules': [
-            {
-                'pattern': r'(?:credit|card|cc|payment).*?(?:number|num|id)',
-                'strategy': 'credit_card'
-            },
-            {
-                'pattern': r'(?:ssn|social|security).*?(?:number|num)',
-                'strategy': 'ssn'
-            },
-            {
-                'pattern': r'(?:email|mail|e-mail)',
-                'strategy': 'email'
-            }
-        ]
-    }
-}
+import asyncio
+from slpy import AdapterTransport, ConsoleTransport, UniversalAdapter, slpy
 
-await syntropy_log.init(config)
+ledger = AdapterTransport(name='ledger', adapter=UniversalAdapter(
+    executor=lambda entry: print('ledger got', entry['email'])))
+
+async def main():
+    await slpy.init({
+        'logger': {'transports': [ConsoleTransport(), ledger]},
+        'masking': {'exempt_transports': ['ledger']},
+    })
+    slpy.get_logger('shop').audit('Refund', email='john@example.com')
+    await slpy.shutdown()
+
+asyncio.run(main())
 ```
 
-### 2. Reglas Dinámicas
-
-```python
-# Agregar reglas en tiempo de ejecución
-syntropy_log.add_masking_rule(
-    pattern=r'(?:phone|tel|mobile|cell).*?(?:number|num)',
-    strategy='phone'
-)
-
-syntropy_log.add_masking_rule(
-    pattern=r'(?:token|key|auth|jwt|bearer)',
-    strategy='token'
-)
+```text
+{"level":"audit","message":"Refund","timestamp":"…","service":"shop","email":"j***@example.com"}
+ledger got john@example.com
 ```
 
-### 3. Uso Directo
+Only the masking is skipped. The Logging Matrix, the sanitizer and the size limits still apply. A name
+that is not a configured transport stops `init()`.
 
-```python
-# Enmascarar datos directamente
-sensitive_data = {
-    "user": {
-        "credit_card": "4111-1111-1111-1111",
-        "ssn": "123-45-6789"
-    }
-}
+## Depth
 
-masked_data = syntropy_log.mask_data(sensitive_data)
-```
+Masking goes `masking.max_depth` levels down, 10 by default. A dict or a list below that is replaced by
+`[MAX_DEPTH]`: going on with the value itself would send it out unmasked.
 
-### 4. Enmascaramiento Automático en Logs
+## When masking fails
 
-```python
-# Se aplica automáticamente a todos los logs
-syntropy_log.add_context("user_credit_card", "4111-1111-1111-1111")
-syntropy_log.add_context("user_ssn", "123-45-6789")
-
-syntropy_log.info("User payment processed", 
-                 payment_data={
-                     "card_number": "5555-5555-5555-5555",
-                     "cvv": "123"
-                 })
-# Los datos sensibles se enmascaran automáticamente
-```
-
-## 🎨 Estrategias de Enmascaramiento
-
-### Credit Card
-```python
-# Input: "4111-1111-1111-1111"
-# Output: "****-****-****-1111" (preserve_length=True)
-# Output: "****-****-****-1111" (preserve_length=False)
-```
-
-### SSN (Social Security Number)
-```python
-# Input: "123-45-6789"
-# Output: "***-**-6789" (preserve_length=True)
-# Output: "***-**-6789" (preserve_length=False)
-```
-
-### Email
-```python
-# Input: "john.doe@example.com"
-# Output: "j***e@example.com"
-```
-
-### Phone
-```python
-# Input: "555-123-4567"
-# Output: "***-***-4567" (preserve_length=True)
-# Output: "***-***-4567" (preserve_length=False)
-```
-
-### Password
-```python
-# Input: "secret123"
-# Output: "********"
-```
-
-### Token
-```python
-# Input: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-# Output: "eyJh***...***IkpXVCJ9..."
-```
-
-## 🎯 Casos de Uso Avanzados
-
-### 1. Reglas Personalizadas
-
-```python
-def custom_phone_mask(value: str) -> str:
-    """Custom phone masking that shows only area code."""
-    if len(value) >= 10:
-        return f"({value[:3]}) ***-****"
-    return "*" * len(value)
-
-syntropy_log.add_masking_rule(
-    pattern=r"custom_phone",
-    strategy="custom",
-    custom_mask=custom_phone_mask
-)
-```
-
-### 2. Configuración por Entorno
-
-```python
-# Desarrollo - Enmascaramiento mínimo
-if environment == "development":
-    syntropy_log.add_masking_rule(r"password", "password")
-    syntropy_log.add_masking_rule(r"token", "token")
-
-# Producción - Enmascaramiento completo
-elif environment == "production":
-    syntropy_log.add_masking_rule(r"(?:credit|card|cc|payment).*?(?:number|num|id)", "credit_card")
-    syntropy_log.add_masking_rule(r"(?:ssn|social|security).*?(?:number|num)", "ssn")
-    syntropy_log.add_masking_rule(r"(?:email|mail|e-mail)", "email")
-    syntropy_log.add_masking_rule(r"(?:phone|tel|mobile|cell).*?(?:number|num)", "phone")
-    syntropy_log.add_masking_rule(r"(?:token|key|auth|jwt|bearer)", "token")
-    syntropy_log.add_masking_rule(r"(?:password|pass|pwd|secret)", "password")
-```
-
-### 3. Enmascaramiento Selectivo
-
-```python
-# Solo enmascarar ciertos campos en ciertos contextos
-async def process_payment(payment_data):
-    # Enmascarar datos de pago
-    syntropy_log.add_masking_rule(r"(?:credit|card|cc|payment).*?(?:number|num|id)", "credit_card")
-    
-    # Procesar pago...
-    syntropy_log.info("Payment processed", payment_data=payment_data)
-    
-    # Remover regla específica después
-    # (Las reglas son acumulativas, no se pueden remover individualmente)
-```
-
-## 📈 Performance
-
-### Benchmarks
-
-```python
-# Objeto simple (1 nivel)
-# - Sin aplanado: ~0.1ms
-# - Con aplanado: ~0.05ms (50% más rápido)
-
-# Objeto complejo (5 niveles, 100 campos)
-# - Sin aplanado: ~2.5ms
-# - Con aplanado: ~0.8ms (68% más rápido)
-
-# Objeto muy complejo (10 niveles, 1000 campos)
-# - Sin aplanado: ~15ms
-# - Con aplanado: ~3ms (80% más rápido)
-```
-
-### Optimizaciones
-
-1. **Regex Pre-compilado** - Patrones compilados una vez
-2. **Flattening Lineal** - Sin recursión compleja
-3. **Rule Matching Optimizado** - Primera regla que coincide gana
-4. **Memory Efficient** - Procesamiento en-place cuando es posible
-
-## 🚀 Best Practices
-
-### 1. Configurar Reglas al Inicializar
-
-```python
-# ✅ Correcto
-config = {
-    'masking': {
-        'rules': [
-            {'pattern': r'credit_card', 'strategy': 'credit_card'},
-            {'pattern': r'password', 'strategy': 'password'}
-        ]
-    }
-}
-await syntropy_log.init(config)
-```
-
-### 2. Usar Patrones Específicos
-
-```python
-# ✅ Correcto - Patrón específico
-syntropy_log.add_masking_rule(r'credit_card_number', 'credit_card')
-
-# ❌ Evitar - Patrón muy amplio
-syntropy_log.add_masking_rule(r'.*', 'password')  # Enmascara todo
-```
-
-### 3. Probar Reglas
-
-```python
-# Probar reglas antes de usar en producción
-test_data = {"credit_card": "4111-1111-1111-1111"}
-masked = syntropy_log.mask_data(test_data)
-print(f"Masked: {masked}")  # Debería ser "****-****-****-1111"
-```
-
-### 4. Monitorear Performance
-
-```python
-# Verificar estadísticas del motor
-stats = syntropy_log.get_masking_stats()
-print(f"Total rules: {stats['total_rules']}")
-print(f"Custom rules: {stats['custom_rules']}")
-```
-
-## 🔧 Troubleshooting
-
-### Datos No Enmascarados
-
-```python
-# Problema: Los datos no se enmascaran
-# Solución: Verificar que el patrón coincida
-syntropy_log.add_masking_rule(r'credit_card', 'credit_card')  # Patrón exacto
-# vs
-syntropy_log.add_masking_rule(r'(?:credit|card).*?(?:number|num)', 'credit_card')  # Patrón flexible
-```
-
-### Performance Degradada
-
-```python
-# Problema: Enmascaramiento lento
-# Solución: Usar patrones más específicos
-# ❌ Lento
-syntropy_log.add_masking_rule(r'.*', 'password')
-
-# ✅ Rápido
-syntropy_log.add_masking_rule(r'(?:password|pass|pwd)', 'password')
-```
-
-### Reglas Conflictivas
-
-```python
-# Problema: Reglas que se solapan
-# Solución: Ordenar reglas de más específica a más general
-syntropy_log.add_masking_rule(r'credit_card_number', 'credit_card')  # Específica
-syntropy_log.add_masking_rule(r'(?:credit|card).*?(?:number|num)', 'credit_card')  # General
-```
-
-## 🎯 Integración con Logger Matrix
-
-El DataMaskingEngine se integra perfectamente con la Logger Matrix:
-
-```python
-# Logger Matrix filtra qué campos se imprimen
-syntropy_log.configure_logger_matrix(
-    include_fields=['user_id', 'action'],
-    exclude_fields=['debug_data']
-)
-
-# DataMaskingEngine enmascara los datos sensibles
-syntropy_log.add_masking_rule(r'credit_card', 'credit_card')
-
-# Resultado: Solo campos importantes + datos enmascarados
-syntropy_log.add_context('user_id', '12345')
-syntropy_log.add_context('credit_card', '4111-1111-1111-1111')  # Se enmascara
-syntropy_log.add_context('debug_data', {...})  # Se excluye
-
-syntropy_log.info('User action')
-# Output: Solo user_id + credit_card enmascarado
-```
-
----
-
-**SyntropyLog Python** - Data Masking Engine con velocidad extrema 🚀🔒
+A log call never raises. If a rule fails, the entry goes out with `level`, `message`, `timestamp`,
+`service` and `_masking_failed: true`, without its fields. The failure is counted in
+`get_stats().masking_failures` and handed to `masking.on_masking_error`, which never receives the data.

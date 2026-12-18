@@ -8,6 +8,8 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from .config_check import config_problems
+from .limits import Limits
 
 VALID_LEVELS = ("debug", "info", "warn", "error", "audit", "silent")
 
@@ -25,6 +27,13 @@ class LoggerConfig:
     transports: List[Any] = field(default_factory=list)
     # Called when a transport raises: on_log_failure(exc, transport). Never raises.
     on_log_failure: Optional[Any] = None
+    # Take over Python's `logging` while slpy is initialized (see stdlib_capture.py).
+    capture_stdlib: bool = False
+    # How much of a value one line carries; 0 is no limit. A cut text ends in `...`, a cut
+    # list or dict says how much is missing, and `exception` is never cut.
+    max_string_length: int = Limits.max_string_length
+    max_list_items: int = Limits.max_list_items
+    max_dict_keys: int = Limits.max_dict_keys
 
 
 @dataclass
@@ -39,6 +48,9 @@ class ContextConfig:
     # Longest inbound header value taken, in characters (a UUID is 36). A longer one is
     # discarded, never cut: a cut id would not match the caller's. 0 disables the cap.
     max_inbound_length: int = 128
+    # With no usable correlation_id header, take the trace id of a W3C `traceparent`
+    # before generating one. Same default as SyntropyLog.
+    parse_traceparent: bool = True
 
 
 @dataclass
@@ -88,12 +100,19 @@ def _duplicate_wire_names(outbound: Dict[str, Dict[str, str]]) -> List[str]:
     return problems
 
 
+def _section(raw: Any, name: str) -> Dict[str, Any]:
+    """A section as written, or an empty one when it is not a dict: `validate` says so."""
+    section = raw.get(name, {}) if isinstance(raw, dict) else {}
+    return section if isinstance(section, dict) else {}
+
+
 class ConfigManager:
     def __init__(self, raw: Dict[str, Any]):
-        logger_raw  = raw.get("logger", {})
-        context_raw = raw.get("context", {})
-        masking_raw = raw.get("masking", {})
-        obs_raw     = raw.get("observability", {})
+        self._raw = raw
+        logger_raw  = _section(raw, "logger")
+        context_raw = _section(raw, "context")
+        masking_raw = _section(raw, "masking")
+        obs_raw     = _section(raw, "observability")
 
         level = os.getenv("SLPY_LOG_LEVEL", logger_raw.get("level", "info"))
 
@@ -102,12 +121,17 @@ class ConfigManager:
                 level=level,
                 transports=logger_raw.get("transports", []),
                 on_log_failure=logger_raw.get("on_log_failure"),
+                capture_stdlib=logger_raw.get("capture_stdlib", False),
+                max_string_length=logger_raw.get("max_string_length", Limits.max_string_length),
+                max_list_items=logger_raw.get("max_list_items", Limits.max_list_items),
+                max_dict_keys=logger_raw.get("max_dict_keys", Limits.max_dict_keys),
             ),
             context=ContextConfig(
                 inbound=context_raw.get("inbound", {}),
                 outbound=context_raw.get("outbound", {}),
                 custom_headers=context_raw.get("custom_headers", []),
                 max_inbound_length=context_raw.get("max_inbound_length", 128),
+                parse_traceparent=context_raw.get("parse_traceparent", True),
             ),
             masking=MaskingConfig(
                 enable_default_rules=masking_raw.get("enable_default_rules", True),
@@ -120,18 +144,25 @@ class ConfigManager:
                 transports=obs_raw.get("transports", []),
                 enabled=obs_raw.get("enabled", True),
             ),
-            logging_matrix=raw.get("logging_matrix", {}),
-            retention_policies=raw.get("retention_policies", {}),
+            logging_matrix=_section(raw, "logging_matrix"),
+            retention_policies=_section(raw, "retention_policies"),
         )
 
     def validate(self) -> None:
         validate_level(self._config.logger.level)
-        limit = self._config.context.max_inbound_length
-        if isinstance(limit, bool) or not isinstance(limit, int):
-            raise ValueError("context.max_inbound_length must be a whole number, not {!r}".format(limit))
-        duplicates = _duplicate_wire_names(self._config.context.outbound)
-        if duplicates:
-            raise ValueError("; ".join(duplicates))
+        # The names can only be compared once their shape is known to be right.
+        problems = config_problems(self._raw) or _duplicate_wire_names(self._config.context.outbound)
+        if problems:
+            raise ValueError("; ".join(problems))
+
+    @property
+    def limits(self) -> Limits:
+        return Limits(
+            max_string_length=self._config.logger.max_string_length,
+            max_list_items=self._config.logger.max_list_items,
+            max_dict_keys=self._config.logger.max_dict_keys,
+            max_depth=self._config.masking.max_depth,
+        )
 
     @property
     def logger(self) -> LoggerConfig:

@@ -4,13 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "slpy-log"
-version = "2.1.0"
+version = "2.2.0"
 description = "The Declarative Observability Framework for Python"
 readme = "README.md"
-license = { text = "Apache-2.0" }
 authors = [{ name = "Syntropysoft", email = "info@syntropysoft.com" }]
 requires-python = ">=3.7"
 dependencies = []
+# In setup.py. As a table here it stops building on 2027-02-18, and as a string it needs a
+# setuptools that does not run on 3.7.
+dynamic = ["license"]
 keywords = ["logging", "observability", "masking", "context", "fastapi", "async"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
