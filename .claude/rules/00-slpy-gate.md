@@ -27,7 +27,7 @@
 ## Qué es
 
 Puerto Python de SyntropyLog, publicado en PyPI como **`slpy-log`** (paquete importable: `slpy`),
-versión `1.0.0`, `requires-python >=3.7`. Propagación sobre `contextvars`/asyncio, middleware
+versión en `pyproject.toml`, `requires-python >=3.7`. Propagación sobre `contextvars`/asyncio, middleware
 FastAPI opcional, motor de masking en Rust opcional propio.
 
 ## Gate

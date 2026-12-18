@@ -1,9 +1,7 @@
 # slpy → SyntropyLog parity roadmap
 
-**Status:** slpy 1.0.0 (PyPI `slpy-log`) has family parity on matrix / durable / safety / testing
-and context propagation, and is **behind on masking canon and on retention**. 197 tests green on
-`develop` with every optional dependency installed (`slpy-native` + `fastapi` + `httpx`); 174
-passed / 15 skipped without them. Verified from CPython 3.7.17 (the declared floor) to 3.13.
+**Status:** slpy 2.0.0 is what PyPI serves; 2.1.0 is the hardening release of the 2026-12-18
+review below. Behind the family on the stdlib `logging` bridge and `traceparent`, planned for 2.2.0.
 
 This document records what source audits verified — **2026-07-10** while planning the JVM port,
 **2026-08-23** aligning against SyntropyLog 2.1.0 and sl4n 1.1.0 — and the remaining gaps vs the
@@ -28,7 +26,7 @@ have the same file).
 - **Fluent API (partial)** — `child`, `with_meta`, `with_retention`.
 - **Context propagation** — `contextvars`, inbound/outbound wire-name maps, `custom_headers`,
   FastAPI/ASGI middleware with per-source mapping.
-- **Audit level, always-on** — `logger.audit()` emits with `_force=True` regardless of configured
+- **Audit level, always-on** — `logger.audit()` is always emitted, regardless of configured
   level. **Only sibling besides JS that has it** (.NET lacks it; JVM plans an `AUDIT` Marker).
 - **Broker propagation primitive** — `get_propagation_headers("kafka")` applies the outbound map
   for manual producer-side propagation. More distributed story than .NET/JVM have.
@@ -140,6 +138,30 @@ pytest and never builds the addon, and there was no workflow at all on push or P
 addon locally and ran them: **they pass**. The gap was never coverage, it was execution — a
 control nobody runs is not a control. Closed by `ci.yml` (`parity-native`), where a skipped test
 is a failed job.
+
+## Review 2026-12-18 — the 2.1.0 hardening
+
+slpy was probed against SyntropyLog `develop` and sl4n 1.5.0 the way sl4n was on 2026-12-12. What
+changed is in `CHANGELOG.md`; every fix has a test that failed on 2.0.0. The boundary decisions are
+the ones Gabriel took for sl4n on 2026-12-12: the framework wins over a caller's field, a config
+that cannot be honoured stops the start, non-finite numbers travel by name, and an inbound id over
+128 characters is discarded.
+
+Divergences from the Node reference, on purpose:
+
+- **Reserved fields win.** In SyntropyLog the caller's metadata is merged over the derived
+  retention fields (`Logger.ts`); here, as in sl4n, it cannot replace them.
+- **The default rules mask more.** `mail`, `mobile`, `tel`, and the PascalCase forms listed in
+  `MASKS_MORE` (`test_masking_defaults_parity.py`). Never less: the test fails in that direction.
+- **`NaN` is written as `"NaN"`,** where JavaScript writes `null`.
+
+Open, not decided:
+
+- [ ] **A retention policy with a misspelled unit starts and emits no `retention_until`**
+      (`{'year': 7}`). Unknown config keys are ignored across the family (SyntropyLog's `object()`
+      validator keeps them, sl4n does the same), so refusing this one is a boundary decision.
+- [ ] **`slpy-native` is not on PyPI** and the name is free for anyone to take. The README no longer
+      tells people to `pip install` it.
 
 ## Python salvedades (intentional — keep them)
 

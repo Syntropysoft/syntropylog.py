@@ -11,9 +11,10 @@ UniversalAdapter — provide an executor function and slpy handles the rest.
 import asyncio
 import datetime
 import inspect
-import json
 import sys
-from typing import Any, Callable, Dict, FrozenSet, Optional
+from typing import Any, Callable, Dict, FrozenSet, Optional, Set
+
+from .json_line import dumps
 
 # ---------------------------------------------------------------------------
 # ANSI codes — no external dependencies
@@ -102,8 +103,23 @@ def resolve_exempt_transports(names, pool) -> FrozenSet[str]:
     return frozenset(names)
 
 
+def _write_line(entry: Dict[str, Any]) -> None:
+    """One JSON line to stdout. Escapes to ASCII only when stdout's encoding (or a
+    lone surrogate) leaves no other way to write the line."""
+    try:
+        sys.stdout.write(dumps(entry) + "\n")
+    except UnicodeEncodeError:
+        sys.stdout.write(dumps(entry, ensure_ascii=True) + "\n")
+    sys.stdout.flush()
+
+
 class Transport:
     """Base transport. Override log() in subclasses.
+
+    Let a failure raise: the logger isolates it, so the application and the other
+    transports never see it, and that is how it gets counted in `get_stats()`,
+    reported through `on_log_failure` and, behind a `DurableFileTransport`, spooled.
+    Swallowing it here loses the entry with nothing to show for it.
 
     Set `self.name` if the app config needs to address this instance — several
     adapters of the same class, or a sink listed in `masking.exempt_transports`.
@@ -124,13 +140,7 @@ class ConsoleTransport(Transport):
     """
 
     def log(self, entry: Dict[str, Any]) -> None:
-        try:
-            sys.stdout.write(
-                json.dumps(entry, separators=(",", ":"), ensure_ascii=False) + "\n"
-            )
-            sys.stdout.flush()
-        except Exception:
-            pass  # Silent observer — never interrupt the application
+        _write_line(entry)
 
 
 class PrettyConsoleTransport(Transport):
@@ -166,17 +176,17 @@ class PrettyConsoleTransport(Transport):
             self._colors = sys.stdout.isatty()
         else:
             self._colors = colors
-        self._fallback = ConsoleTransport()
 
     def log(self, entry: Dict[str, Any]) -> None:
         if not self._colors:
-            self._fallback.log(entry)
+            _write_line(entry)
             return
+        line = self._format(entry)
         try:
-            sys.stdout.write(self._format(entry) + "\n")
-            sys.stdout.flush()
-        except Exception:
-            pass
+            sys.stdout.write(line + "\n")
+        except UnicodeEncodeError:
+            sys.stdout.write(line.encode("ascii", "backslashreplace").decode("ascii") + "\n")
+        sys.stdout.flush()
 
     def _format(self, entry: Dict[str, Any]) -> str:
         level     = str(entry.get("level", "info")).lower()
@@ -195,7 +205,7 @@ class PrettyConsoleTransport(Transport):
             if k in _CORE_FIELDS:
                 continue
             if isinstance(v, dict):
-                pairs.append(f"{k}={json.dumps(v, separators=(',', ':'))}")
+                pairs.append(f"{k}={dumps(v)}")
             else:
                 pairs.append(f"{k}={v}")
         tail = ("  " + "  ".join(pairs)) if pairs else ""
@@ -229,17 +239,33 @@ class UniversalAdapter:
 
     def __init__(self, executor: Callable[[Dict[str, Any]], Any]) -> None:
         self._executor = executor
-        self._is_async = inspect.iscoroutinefunction(executor)
+        # The loop keeps only a weak reference to its tasks: without this one, a
+        # delivery in flight can be garbage-collected before it finishes.
+        self._in_flight: Set["asyncio.Future[Any]"] = set()
 
-    def execute(self, data: Dict[str, Any]) -> None:
-        if self._is_async:
-            try:
-                loop = asyncio.get_running_loop()
-                loop.create_task(self._executor(data))
-            except RuntimeError:
-                asyncio.run(self._executor(data))
-        else:
-            self._executor(data)
+    def execute(self, data: Dict[str, Any]) -> Optional["asyncio.Future[Any]"]:
+        """Run the executor and let its failure raise.
+
+        An async executor inside a running loop cannot have failed yet: its task is
+        returned so the caller can find out. Anything awaitable counts as async,
+        `lambda e: store.save(e)` included.
+        """
+        result = self._executor(data)
+        if not inspect.isawaitable(result):
+            return None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            asyncio.run(_await(result))
+            return None
+        task = loop.create_task(_await(result))
+        self._in_flight.add(task)
+        task.add_done_callback(self._in_flight.discard)
+        return task
+
+
+async def _await(awaitable: Any) -> Any:
+    return await awaitable
 
 
 class AdapterTransport(Transport):
@@ -273,9 +299,7 @@ class AdapterTransport(Transport):
         self._adapter = adapter
         self._formatter = formatter
 
-    def log(self, entry: Dict[str, Any]) -> None:
-        try:
-            data = self._formatter(entry) if self._formatter else entry
-            self._adapter.execute(data)
-        except Exception:
-            pass  # Silent observer — never interrupt the application
+    def log(self, entry: Dict[str, Any]) -> Optional["asyncio.Future[Any]"]:  # type: ignore[override]
+        """Deliver the entry. Raises when the executor does — see `Transport` — and
+        returns the pending task when the executor is async."""
+        return self._adapter.execute(self._formatter(entry) if self._formatter else entry)
