@@ -36,6 +36,12 @@ WILDCARD = "*"
 _EMPTY: FrozenSet[str] = frozenset()
 
 
+def _is_list_of_names(fields: object) -> bool:
+    return isinstance(fields, (list, tuple, set, frozenset)) and all(
+        isinstance(name, str) for name in fields
+    )
+
+
 class LoggingMatrix:
     """
     Per-level whitelist of context fields. Build via LoggingMatrix.create().
@@ -52,13 +58,20 @@ class LoggingMatrix:
 
     @classmethod
     def create(cls, matrix: Optional[Dict[str, List[str]]]) -> "LoggingMatrix":
-        """Build a matrix from config. None/empty → no filtering."""
+        """Build a matrix from config. None/empty → no filtering.
+
+        A level that is not a list of names raises ValueError: `'info': 'user_id'`
+        would read as its letters and drop every context field in silence.
+        """
         if not matrix:
             return cls({}, configured=False)
-        by_level = {
-            str(level).lower(): frozenset(fields or [])
-            for level, fields in matrix.items()
-        }
+        for level, fields in matrix.items():
+            if not _is_list_of_names(fields):
+                raise ValueError(
+                    "logging_matrix[{!r}] must be a list of field names, e.g. ['*'] "
+                    "([] drops all context), not {!r}".format(level, fields)
+                )
+        by_level = {str(level).lower(): frozenset(fields) for level, fields in matrix.items()}
         return cls(by_level, configured=True)
 
     @property

@@ -7,10 +7,10 @@ Lifecycle: await slpy.init(config) → use → await slpy.shutdown()
 from contextlib import asynccontextmanager
 from typing import Any, Dict, FrozenSet, Optional
 
-from .config import ConfigManager
+from .config import ConfigManager, validate_level
 from .context import ContextManager
 from .logger import Logger
-from .masking import MaskingEngine, MaskingRule, MaskingStrategy
+from .masking import MaskingEngine, rules_from_config
 from .matrix import LoggingMatrix
 from .observability import ConsoleObservabilityTransport, ObservabilityEngine, OutboundEvent
 from .retention import RetentionRegistry
@@ -73,18 +73,9 @@ class SyntropyLog:
 
         # Masking
         masking_cfg = cfg.masking
-        extra_rules = [
-            MaskingRule(
-                pattern=r["pattern"],
-                strategy=MaskingStrategy(r.get("strategy", "token")),
-                preserve_length=r.get("preserve_length", True),
-                mask_char=r.get("mask_char", "*"),
-            )
-            for r in masking_cfg.rules
-        ]
         self._masking = MaskingEngine(
             enable_default_rules=masking_cfg.enable_default_rules,
-            extra_rules=extra_rules or None,
+            extra_rules=rules_from_config(masking_cfg.rules),
             max_depth=masking_cfg.max_depth,
             on_masking_error=masking_cfg.on_masking_error,
         )
@@ -162,11 +153,13 @@ class SyntropyLog:
             yield
 
     def set_level(self, level: str) -> None:
-        """Change log level at runtime for all loggers."""
+        """Change log level at runtime for all loggers, the ones derived with
+        child() / with_meta() / with_retention() included."""
         self._require_initialized()
+        validate_level(level)
         self._config.logger.level = level
         for logger in self._loggers.values():
-            logger._level = level
+            logger._live.level = level
 
     def reconfigure_logging_matrix(self, matrix: Dict[str, list]) -> None:
         """
@@ -180,7 +173,7 @@ class SyntropyLog:
         self._require_initialized()
         self._matrix = LoggingMatrix.create(matrix)
         for logger in self._loggers.values():
-            logger._matrix = self._matrix
+            logger._live.matrix = self._matrix
 
     def get_propagation_headers(self, target: Optional[str] = None) -> Dict[str, str]:
         """
@@ -259,6 +252,8 @@ class SyntropyLog:
             stats.logs_processed      # entries emitted
             stats.transport_failures  # transport.log() raised (isolated)
             stats.masking_failures    # masking failed (safe payload emitted)
+            stats.failed_entries      # the entry could not be built
+            stats.reserved_field_drops  # caller fields named like a framework one
             stats.uptime_seconds
             stats.native_active       # Rust masking engine in use
         """

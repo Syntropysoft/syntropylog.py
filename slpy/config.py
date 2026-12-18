@@ -9,6 +9,16 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 
+VALID_LEVELS = ("debug", "info", "warn", "error", "audit", "silent")
+
+
+def validate_level(level: Any) -> None:
+    if level not in VALID_LEVELS:
+        raise ValueError(
+            "Invalid log level '{}'. Valid levels: {}".format(level, ", ".join(VALID_LEVELS))
+        )
+
+
 @dataclass
 class LoggerConfig:
     level: str = "info"
@@ -26,6 +36,9 @@ class ContextConfig:
     outbound: Dict[str, Dict[str, str]] = field(default_factory=dict)
     # Custom headers to extract from inbound requests and propagate as-is
     custom_headers: List[str] = field(default_factory=list)
+    # Longest inbound header value taken, in characters (a UUID is 36). A longer one is
+    # discarded, never cut: a cut id would not match the caller's. 0 disables the cap.
+    max_inbound_length: int = 128
 
 
 @dataclass
@@ -60,6 +73,21 @@ class Config:
     retention_policies: Dict[str, Any] = field(default_factory=dict)
 
 
+def _duplicate_wire_names(outbound: Dict[str, Dict[str, str]]) -> List[str]:
+    """Targets where two fields travel under one name, so one would overwrite the other.
+    Compared ignoring case, as HTTP header names are."""
+    problems = []
+    for target, names in outbound.items():
+        taken: Dict[str, str] = {}
+        for field_name, wire_name in names.items():
+            key = str(wire_name).lower()
+            if key in taken:
+                problems.append("context.outbound['{}'] maps '{}' and '{}' to the same name '{}'".format(
+                    target, taken[key], field_name, wire_name))
+            taken.setdefault(key, field_name)
+    return problems
+
+
 class ConfigManager:
     def __init__(self, raw: Dict[str, Any]):
         logger_raw  = raw.get("logger", {})
@@ -79,6 +107,7 @@ class ConfigManager:
                 inbound=context_raw.get("inbound", {}),
                 outbound=context_raw.get("outbound", {}),
                 custom_headers=context_raw.get("custom_headers", []),
+                max_inbound_length=context_raw.get("max_inbound_length", 128),
             ),
             masking=MaskingConfig(
                 enable_default_rules=masking_raw.get("enable_default_rules", True),
@@ -96,12 +125,13 @@ class ConfigManager:
         )
 
     def validate(self) -> None:
-        valid_levels = {"debug", "info", "warn", "error", "audit", "silent"}
-        if self._config.logger.level not in valid_levels:
-            raise ValueError(
-                f"Invalid log level '{self._config.logger.level}'. "
-                f"Valid levels: {valid_levels}"
-            )
+        validate_level(self._config.logger.level)
+        limit = self._config.context.max_inbound_length
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise ValueError("context.max_inbound_length must be a whole number, not {!r}".format(limit))
+        duplicates = _duplicate_wire_names(self._config.context.outbound)
+        if duplicates:
+            raise ValueError("; ".join(duplicates))
 
     @property
     def logger(self) -> LoggerConfig:

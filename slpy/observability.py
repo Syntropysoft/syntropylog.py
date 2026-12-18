@@ -61,13 +61,11 @@ class ConsoleObservabilityTransport(ObservabilityTransport):
     """
 
     def emit(self, event: OutboundEvent) -> None:
-        import json
         import sys
+
+        from .json_line import dumps
         try:
-            sys.stdout.write(
-                json.dumps(event.to_dict(), separators=(",", ":"), ensure_ascii=False)
-                + "\n"
-            )
+            sys.stdout.write(dumps(event.to_dict()) + "\n")
             sys.stdout.flush()
         except Exception:
             pass
